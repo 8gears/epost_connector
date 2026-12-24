@@ -336,7 +336,8 @@ With **Check Purchase Invoices on Submit** set in ePost Settings (off by default
 Invoice is submitted only if it has a Supplier Invoice No, a Supplier Invoice Date and an
 attachment, and if the supplier has no other invoice with that number in the fiscal year or of
 the same date (`bill_checks.py`). This holds for every Purchase Invoice, not only those from a
-letter. Drafts are never checked, and neither is an invoice that carries a `bexio_id`, though its
+letter. A credit note may repeat the number of its invoice, but not that of another credit note.
+Drafts are never checked, and neither is an invoice that carries a `bexio_id`, though its
 number counts. Leave ERPNext's own *Check Supplier Invoice Number Uniqueness* off if you also load
 invoices from an old system: it refuses those too.
 

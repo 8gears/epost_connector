@@ -113,6 +113,13 @@ class TestBillChecks(ImportTestCase):
 		with self.assertRaisesRegex(frappe.DuplicateEntryError, first.name):
 			second.submit()
 
+	def test_a_number_stored_with_spaces_is_still_found_and_a_longer_one_is_not(self):
+		draft = self.bill(bill_no="R-1")
+		frappe.db.set_value("Purchase Invoice", draft.name, "bill_no", " R-1")
+		self.bill(bill_no="R-11").submit()
+		with self.assertRaisesRegex(frappe.DuplicateEntryError, draft.name):
+			self.bill(bill_no="r-1").submit()
+
 	def test_the_same_number_passes_for_another_supplier_or_another_year(self):
 		self.bill().submit()
 		self.bill(supplier=ensure_supplier("Andere Elektro AG")).submit()

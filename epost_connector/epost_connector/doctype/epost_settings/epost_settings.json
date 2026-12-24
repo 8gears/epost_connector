@@ -178,7 +178,7 @@
   },
   {
    "default": "0",
-   "description": "Refuse to submit a Purchase Invoice without a Supplier Invoice No, a Supplier Invoice Date or an attachment, or with a number this supplier already has in the fiscal year. Drafts and invoices copied from Bexio are not checked.",
+   "description": "Refuse to submit a Purchase Invoice without a Supplier Invoice No, a Supplier Invoice Date or an attachment, or with a number this supplier already has in the fiscal year or on an invoice of the same date. Drafts and invoices copied from Bexio are not checked.",
    "fieldname": "check_bills",
    "fieldtype": "Check",
    "label": "Check Purchase Invoices on Submit"

@@ -66,15 +66,18 @@ def find_same_number(doc) -> str | None:
 		filters={
 			"company": doc.company,
 			"supplier": doc.supplier,
-			"bill_no": doc.bill_no,
+			# `like`, so that a number stored with spaces around it is found; compared below.
+			"bill_no": ("like", f"%{doc.bill_no}%"),
 			"is_return": cint(doc.is_return),
 			"name": ("!=", doc.name),
 			"docstatus": ("<", 2),
 		},
-		fields=["name", "posting_date", "bill_date"],
+		fields=["name", "bill_no", "posting_date", "bill_date"],
 		order_by="docstatus desc, creation asc",
 	)
 	for other in others:
+		if other.bill_no.strip().casefold() != doc.bill_no.casefold():
+			continue
 		same_year = year.year_start_date <= getdate(other.posting_date) <= year.year_end_date
 		if same_year or other.bill_date == getdate(doc.bill_date):
 			return other.name

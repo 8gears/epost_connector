@@ -223,7 +223,7 @@ def _only_charged_row(invoice):
 
 def _total_note(invoice, values: Any) -> list[str]:
 	"""Say when the draft does not owe what the bill asks for, whatever the reason."""
-	if values.gross_amount is None:
+	if values.gross_amount is None or (values.currency and values.currency != invoice.currency):
 		return []
 	invoice.calculate_taxes_and_totals()
 	total = abs(flt(invoice.grand_total, invoice.precision("grand_total")))

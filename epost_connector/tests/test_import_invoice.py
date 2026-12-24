@@ -391,21 +391,25 @@ class PrintedVatTest(ImportTestCase):
 		self.assertNotIn("the bill", invoice.review_notes or "")
 
 	def test_a_foreign_bill_books_the_printed_vat_in_its_own_currency(self):
-		frappe.db.set_single_value(
-			"Accounts Settings", "allow_multi_currency_invoices_against_single_party_account", 1
-		)
-		self.addCleanup(
-			frappe.db.set_single_value,
-			"Accounts Settings",
-			"allow_multi_currency_invoices_against_single_party_account",
-			0,
-		)
+		setting = ("Accounts Settings", "allow_multi_currency_invoices_against_single_party_account")
+		self.addCleanup(frappe.db.set_single_value, *setting, frappe.db.get_single_value(*setting))
+		frappe.db.set_single_value(*setting, 1)
 		with patch("epost_connector.epost.import_invoice._exchange_rate", return_value=0.95):
 			invoice = self.draft(8.1, currency="EUR", net_amount=5.70, vat_amount=0.45, gross_amount=6.15)
 
 		self.assertEqual(invoice.currency, "EUR")
 		self.assertEqual(invoice.grand_total, 6.15)
 		self.assertEqual(invoice.taxes[0].base_tax_amount, 0.43)
+
+	def test_a_foreign_bill_drafted_in_the_company_currency_compares_nothing(self):
+		"""0.45 EUR and 0.46 CHF are no rounding apart; the currency note asks for the check."""
+		with patch("epost_connector.epost.import_invoice._supplier_accepts_currency", return_value=False):
+			invoice = self.draft(8.1, currency="EUR", net_amount=5.70, vat_amount=0.45, gross_amount=6.15)
+
+		self.assertEqual(invoice.currency, TEST_CURRENCY)
+		self.assertEqual(invoice.taxes[0].charge_type, "On Net Total")
+		self.assertIn("The letter is in EUR", invoice.review_notes)
+		self.assertNotIn("the bill", invoice.review_notes)
 
 	def test_a_later_change_of_the_net_keeps_the_printed_vat_until_the_template_is_reapplied(self):
 		"""What the review note warns about: a fixed VAT does not follow the lines."""

@@ -314,6 +314,14 @@ editable; submitting is the approval. A letter classified as a credit note is
 drafted as a debit note (a return). `bill_no`, `bill_date` and `due_date` come
 from the extraction, and the letter's PDF is attached.
 
+ERPNext computes VAT to the cent, while Swiss bills round it to 0.05. When all
+lines share one VAT template that charges on one row, and the printed VAT is
+within 0.05 of the computed one, the draft books the printed amount as a fixed
+(`Actual`) tax row, so its total is the bill's. A fixed VAT does not follow a
+later change to the lines: select the taxes template again to have it computed.
+A larger gap keeps the computed VAT. Whenever the draft's total differs from the
+bill's, a review note gives both.
+
 The letter's currency is used when ERPNext accepts it for the supplier (its
 ledger entries or payable account are in that currency or the company currency,
 or multi-currency invoices are allowed) **and** ERPNext has a buying exchange

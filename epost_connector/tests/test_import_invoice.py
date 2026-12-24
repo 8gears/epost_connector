@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from unittest.mock import patch
 
 import frappe
 
@@ -19,7 +20,7 @@ from epost_connector.epost.import_invoice import create_purchase_invoice
 from epost_connector.epost.sync import sync_letters
 from epost_connector.inbox import matching
 from epost_connector.inbox.process import review_hints
-from epost_connector.tests.booking_fixtures import ensure_input_template
+from epost_connector.tests.booking_fixtures import ensure_input_template, ensure_tax_setup
 from epost_connector.tests.site_base import (
 	TEST_CURRENCY,
 	cost_center,
@@ -294,25 +295,31 @@ class PrintedVatTest(ImportTestCase):
 		self.addCleanup(frappe.db.delete, "ePost Rule", {"company": self.company})
 
 	def draft(self, template_rate: float, **values):
-		frappe.get_doc(
-			{
-				"doctype": "ePost Rule",
-				"title": "printed vat",
-				"company": self.company,
-				"apply_when": BEFORE_HISTORY,
-				"supplier": self.supplier,
-				"expense_account": expense_account(self.company),
-				"item_tax_template": ensure_input_template(self.company, template_rate),
-			}
-		).insert(ignore_permissions=True)
 		# The rate printed beside the VAT, as the extractor reads it off the bill.
 		# The rule only offers a template whose rate fits it.
 		breakdown = [{"rate": template_rate, "net": values["net_amount"], "vat": values["vat_amount"]}]
+		return self.draft_from([ensure_input_template(self.company, template_rate)], breakdown, **values)
+
+	def draft_from(self, templates: list[str], breakdown: list[dict], **values):
+		for template in templates:
+			frappe.get_doc(
+				{
+					"doctype": "ePost Rule",
+					"title": f"printed vat {template}",
+					"company": self.company,
+					"apply_when": BEFORE_HISTORY,
+					"supplier": self.supplier,
+					"expense_account": expense_account(self.company),
+					"item_tax_template": template,
+				}
+			).insert(ignore_permissions=True)
 		self.letter_with(
-			vendor_name=SUPPLIER,
-			currency=TEST_CURRENCY,
-			answer=json.dumps({"vat_breakdown": breakdown}),
-			**values,
+			**{
+				"vendor_name": SUPPLIER,
+				"currency": TEST_CURRENCY,
+				"answer": json.dumps({"vat_breakdown": breakdown}),
+				**values,
+			}
 		)
 		result = create_purchase_invoice(self.letter_doc("inbox-1").name, supplier=self.supplier)
 		return frappe.get_doc("Purchase Invoice", result["purchase_invoice"])
@@ -325,6 +332,94 @@ class PrintedVatTest(ImportTestCase):
 		self.assertEqual(invoice.total_taxes_and_charges, 0.45)
 		self.assertEqual(invoice.grand_total, 6.05)
 		self.assertIn("taken from the bill", invoice.review_notes)
+		self.assertNotIn("the bill says", invoice.review_notes)
+
+	def test_vat_printed_below_the_template_is_booked_too(self):
+		"""ePost Service AG bill 770510: 5.70 at 8.1 % is 0.46, the bill says 0.45."""
+		invoice = self.draft(8.1, net_amount=5.70, vat_amount=0.45, gross_amount=6.15)
+
+		self.assertEqual(invoice.total_taxes_and_charges, 0.45)
+		self.assertEqual(invoice.grand_total, 6.15)
+
+	def test_lines_of_one_rate_share_the_printed_vat(self):
+		breakdown = [{"rate": 8.1, "net": 3.00, "vat": 0.24}, {"rate": 8.1, "net": 2.70, "vat": 0.21}]
+		invoice = self.draft_from(
+			[ensure_input_template(self.company, 8.1)],
+			breakdown,
+			net_amount=5.70,
+			vat_amount=0.45,
+			gross_amount=6.15,
+		)
+
+		self.assertEqual(len(invoice.items), 2)
+		self.assertEqual(invoice.grand_total, 6.15)
+
+	def test_a_bill_with_two_rates_keeps_the_computed_vat_and_notes_the_total(self):
+		"""One printed VAT amount cannot be split across rates; the gap is said instead."""
+		mixed = ensure_input_template(self.company, 8.1)
+		self.configure_settings(
+			company=self.company,
+			default_expense_account=expense_account(self.company),
+			default_cost_center=cost_center(self.company),
+			mixed_taxes_template=mixed,
+		)
+		breakdown = [{"rate": 8.1, "net": 5.70, "vat": 0.45}, {"rate": 2.6, "net": 10.00, "vat": 0.25}]
+		invoice = self.draft_from(
+			[mixed, ensure_input_template(self.company, 2.6)],
+			breakdown,
+			net_amount=15.70,
+			vat_amount=0.70,
+			gross_amount=16.40,
+		)
+
+		self.assertEqual(invoice.taxes[0].charge_type, "On Net Total")
+		self.assertEqual(invoice.grand_total, 16.42)
+		self.assertIn("The draft totals 16.42; the bill says 16.40.", invoice.review_notes)
+
+	def test_a_reverse_charge_draft_is_left_alone(self):
+		"""Its Add and Deduct rows cancel out; the bill shows no VAT and none is owed."""
+		invoice = self.draft_from(
+			[ensure_tax_setup(self.company)["reverse"]],
+			[{"rate": 0, "net": 100.0, "vat": 0}],
+			net_amount=100.0,
+			vat_amount=0,
+			gross_amount=100.0,
+		)
+
+		self.assertEqual([tax.charge_type for tax in invoice.taxes], ["On Net Total", "On Net Total"])
+		self.assertEqual(invoice.grand_total, 100.0)
+		self.assertNotIn("the bill", invoice.review_notes or "")
+
+	def test_a_foreign_bill_books_the_printed_vat_in_its_own_currency(self):
+		frappe.db.set_single_value(
+			"Accounts Settings", "allow_multi_currency_invoices_against_single_party_account", 1
+		)
+		self.addCleanup(
+			frappe.db.set_single_value,
+			"Accounts Settings",
+			"allow_multi_currency_invoices_against_single_party_account",
+			0,
+		)
+		with patch("epost_connector.epost.import_invoice._exchange_rate", return_value=0.95):
+			invoice = self.draft(8.1, currency="EUR", net_amount=5.70, vat_amount=0.45, gross_amount=6.15)
+
+		self.assertEqual(invoice.currency, "EUR")
+		self.assertEqual(invoice.grand_total, 6.15)
+		self.assertEqual(invoice.taxes[0].base_tax_amount, 0.43)
+
+	def test_a_later_change_of_the_net_keeps_the_printed_vat_until_the_template_is_reapplied(self):
+		"""What the review note warns about: a fixed VAT does not follow the lines."""
+		invoice = self.draft(8.1, net_amount=5.70, vat_amount=0.45, gross_amount=6.15)
+		self.assertIn("no longer follows", invoice.review_notes)
+
+		invoice.items[0].rate = 100.0
+		invoice.save()
+		self.assertEqual(invoice.total_taxes_and_charges, 0.45)
+
+		invoice.set("taxes", [])
+		invoice.append_taxes_from_master()
+		invoice.save()
+		self.assertEqual(invoice.total_taxes_and_charges, 8.10)
 
 	def test_a_credit_note_carries_the_printed_vat_with_its_sign(self):
 		invoice = self.draft(

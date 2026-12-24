@@ -10,13 +10,16 @@ is a ledger entry, and Bexio is still the book of record during the overlap.
 from __future__ import annotations
 
 import datetime
+import json
 
 import frappe
 
+from epost_connector.booking.suggest import BEFORE_HISTORY
 from epost_connector.epost.import_invoice import create_purchase_invoice
 from epost_connector.epost.sync import sync_letters
 from epost_connector.inbox import matching
 from epost_connector.inbox.process import review_hints
+from epost_connector.tests.booking_fixtures import ensure_input_template
 from epost_connector.tests.site_base import (
 	TEST_CURRENCY,
 	cost_center,
@@ -275,6 +278,78 @@ class InvoiceLineTest(ImportTestCase):
 
 		self.assertTrue(result["purchase_invoice"].startswith("ACC-PINV-"))
 		self.assertEqual(frappe.db.get_value("Purchase Invoice", result["purchase_invoice"], "docstatus"), 0)
+
+
+class PrintedVatTest(ImportTestCase):
+	"""The draft owes what the bill says, not what the template recomputes.
+
+	Figures from KLARA Business AG bill 179874 (erp-8gears#582): net 5.60, VAT at
+	7.7 % printed as 0.45 because Swiss suppliers round VAT to 0.05; the template
+	alone gives 0.43 and a total of 6.03.
+	"""
+
+	def setUp(self) -> None:
+		super().setUp()
+		self.addCleanup(frappe.db.commit)
+		self.addCleanup(frappe.db.delete, "ePost Rule", {"company": self.company})
+
+	def draft(self, template_rate: float, **values):
+		frappe.get_doc(
+			{
+				"doctype": "ePost Rule",
+				"title": "printed vat",
+				"company": self.company,
+				"apply_when": BEFORE_HISTORY,
+				"supplier": self.supplier,
+				"expense_account": expense_account(self.company),
+				"item_tax_template": ensure_input_template(self.company, template_rate),
+			}
+		).insert(ignore_permissions=True)
+		# The rate printed beside the VAT, as the extractor reads it off the bill.
+		# The rule only offers a template whose rate fits it.
+		breakdown = [{"rate": template_rate, "net": values["net_amount"], "vat": values["vat_amount"]}]
+		self.letter_with(
+			vendor_name=SUPPLIER,
+			currency=TEST_CURRENCY,
+			answer=json.dumps({"vat_breakdown": breakdown}),
+			**values,
+		)
+		result = create_purchase_invoice(self.letter_doc("inbox-1").name, supplier=self.supplier)
+		return frappe.get_doc("Purchase Invoice", result["purchase_invoice"])
+
+	def test_the_vat_printed_on_the_bill_is_booked_when_it_is_a_rounding_away(self):
+		invoice = self.draft(7.7, net_amount=5.60, vat_amount=0.45, gross_amount=6.05)
+
+		self.assertEqual(len(invoice.taxes), 1, invoice.review_notes)
+		self.assertEqual(invoice.taxes[0].tax_amount, 0.45)
+		self.assertEqual(invoice.total_taxes_and_charges, 0.45)
+		self.assertEqual(invoice.grand_total, 6.05)
+		self.assertIn("taken from the bill", invoice.review_notes)
+
+	def test_a_credit_note_carries_the_printed_vat_with_its_sign(self):
+		invoice = self.draft(
+			7.7, net_amount=5.60, vat_amount=0.45, gross_amount=6.05, document_kind="Credit Note"
+		)
+
+		self.assertEqual(invoice.is_return, 1)
+		self.assertEqual(invoice.total_taxes_and_charges, -0.45)
+		self.assertEqual(invoice.grand_total, -6.05)
+
+	def test_vat_far_from_the_template_keeps_the_computed_amount_and_says_so(self):
+		"""7.70 read off a bill next to 8.1 % is not a rounding of 8.10; someone must look."""
+		invoice = self.draft(8.1, net_amount=100.0, vat_amount=7.70, gross_amount=107.70)
+
+		self.assertEqual(invoice.taxes[0].charge_type, "On Net Total")
+		self.assertEqual(invoice.total_taxes_and_charges, 8.10)
+		self.assertIn("Check the VAT template", invoice.review_notes)
+
+	def test_vat_that_matches_the_template_leaves_the_row_alone(self):
+		invoice = self.draft(8.1, net_amount=100.0, vat_amount=8.10, gross_amount=108.10)
+
+		self.assertEqual(invoice.taxes[0].charge_type, "On Net Total")
+		self.assertEqual(invoice.grand_total, 108.10)
+		self.assertNotIn("from the bill", invoice.review_notes or "")
+		self.assertNotIn("Check the VAT template", invoice.review_notes or "")
 
 
 class CurrencyTest(ImportTestCase):

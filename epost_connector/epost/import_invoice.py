@@ -31,6 +31,11 @@ CHECK_NOTES = {
 	"amounts_only_on_financial_documents": "Amounts were read off a letter that is not an invoice.",
 }
 
+#: How far the VAT printed on a bill may lie from the template's before the gap
+#: is taken for a wrong rate rather than rounding. Rounding to 0.05 moves VAT by
+#: at most 0.025, and the template's own result is rounded to the cent.
+PRINTED_VAT_TOLERANCE = 0.05
+
 
 @frappe.whitelist()
 def create_purchase_invoice(letter_name: str, supplier: str | None = None) -> dict:
@@ -153,10 +158,62 @@ def _build_invoice(letter: Any, log: Any, settings: Any, company: str, supplier:
 	else:
 		invoice.append("items", _signed(invoice, _build_item(letter, values, settings, company)))
 
+	invoice.set_missing_values()
+	notes += _carry_printed_vat(invoice, values)
 	notes += _check_notes(log)
 	invoice.review_notes = "\n".join(f"• {note}" for note in notes) or None
-	invoice.set_missing_values()
 	return invoice
+
+
+def _carry_printed_vat(invoice, values: Any) -> list[str]:
+	"""Book the VAT printed on the bill when the template's result is a rounding away from it.
+
+	The template computes VAT on the net to the cent; Swiss suppliers round it to
+	0.05 (5.60 at 7.7 % is 0.43, the bill says 0.45). Left alone, the draft owes
+	the supplier a cent or two less than the bill, the payment never clears it,
+	and the input VAT claimed differs from the document. Only a draft whose lines
+	share one VAT template, and whose taxes charge on one row, is changed: that
+	row becomes a fixed amount. A larger gap means the rate is likely wrong, so
+	the computed VAT stays and a note says so.
+	"""
+	if values.vat_amount is None or not invoice.get("taxes"):
+		return []
+	if values.currency and values.currency != invoice.currency:
+		return []
+	if len({item.item_tax_template for item in invoice.items}) != 1:
+		return []
+
+	invoice.calculate_taxes_and_totals()
+	charged = [tax for tax in invoice.taxes if flt(tax.tax_amount)]
+	if len(charged) != 1:
+		return []
+	tax = charged[0]
+	if tax.charge_type != "On Net Total" or tax.add_deduct_tax == "Deduct":
+		return []
+
+	precision = tax.precision("tax_amount")
+	computed = flt(tax.tax_amount, precision)
+	printed = abs(flt(values.vat_amount, precision))
+	if invoice.is_return:
+		printed = -printed
+	gap = flt(abs(printed - computed), precision)
+	if not gap:
+		return []
+	if gap > PRINTED_VAT_TOLERANCE:
+		return [
+			_("The bill shows VAT {0}; template {1} gives {2}. Check the VAT template.").format(
+				_money(printed), invoice.taxes_and_charges, _money(computed)
+			)
+		]
+
+	tax.charge_type = "Actual"
+	tax.tax_amount = printed
+	invoice.calculate_taxes_and_totals()
+	return [
+		_(
+			"VAT {0} taken from the bill (template gives {1}); it no longer follows a change to the net."
+		).format(_money(printed), _money(computed))
+	]
 
 
 def _set_currency(invoice, values: Any, company: str, supplier: str, posting_date) -> list[str]:

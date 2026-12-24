@@ -34,6 +34,15 @@ def ensure_tax_setup(company: str) -> dict[str, str]:
 	return names
 
 
+def ensure_input_template(company: str, rate: float) -> str:
+	"""Input tax charged at `rate` on top of the net, as Item and Purchase templates."""
+	name = _ensure_templates(
+		company, f"Test Input {rate}%", [(_ensure_tax_account(company, INPUT_TAX), rate, "Add")]
+	)
+	frappe.db.commit()
+	return name
+
+
 def expense_accounts(company: str, count: int = 3) -> list[str]:
 	names = frappe.get_all(
 		"Account",

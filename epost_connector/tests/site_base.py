@@ -137,6 +137,7 @@ class ePostSiteTestCase(IntegrationTestCase):
 		"flow_model": None,
 		"booking_use_llm": 0,
 		"mixed_taxes_template": None,
+		"check_bills": 0,
 		"last_sync_at": None,
 		"last_sync_status": None,
 	}

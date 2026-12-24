@@ -10,6 +10,10 @@ required_apps = ["erpnext"]
 
 doctype_js = {"Purchase Invoice": "public/js/purchase_invoice.js"}
 
+doc_events = {
+	"Purchase Invoice": {"before_submit": "epost_connector.bill_checks.before_submit"},
+}
+
 after_install = "epost_connector.inbox.custom_fields.install"
 after_migrate = "epost_connector.inbox.custom_fields.install"
 

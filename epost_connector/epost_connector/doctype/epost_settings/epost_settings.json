@@ -30,6 +30,7 @@
   "accounting_column",
   "default_expense_account",
   "default_cost_center",
+  "check_bills",
   "booking_section",
   "booking_use_llm",
   "booking_column",
@@ -176,6 +177,13 @@
    "options": "Cost Center"
   },
   {
+   "default": "0",
+   "description": "Refuse to submit a Purchase Invoice without a Supplier Invoice No, a Supplier Invoice Date or an attachment, or with a number this supplier already has in the fiscal year or on an invoice of the same date. Drafts and invoices copied from Bexio are not checked.",
+   "fieldname": "check_bills",
+   "fieldtype": "Check",
+   "label": "Check Purchase Invoices on Submit"
+  },
+  {
    "fieldname": "booking_section",
    "fieldtype": "Section Break",
    "label": "Booking Suggestion",
@@ -203,7 +211,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-24 12:00:00.000000",
+ "modified": "2026-12-25 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "ePost Connector",
  "name": "ePost Settings",

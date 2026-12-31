@@ -140,7 +140,8 @@ def _give_up_draft(letter: Any, confirmed: int) -> None:
 	if letter.status == "Drafted":
 		# The draft cannot be brought back, so an undo leads to a review.
 		letter.status = "Needs Review"
-	letter.processing_note = _("Draft {0} was deleted when the letter was linked.").format(invoice.name)
+	deleted = _("Draft {0} was deleted when the letter was linked.").format(invoice.name)
+	letter.processing_note = " ".join(filter(None, (letter.processing_note, deleted)))
 
 
 def _close(letter: Any, status: str, note: str, **link) -> None:

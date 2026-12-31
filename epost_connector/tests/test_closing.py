@@ -177,6 +177,7 @@ class LinkTest(ClosingTestCase):
 			sync_letters()
 		letter = self.letter_doc("inbox-1")
 		letter.status = "Ignored"
+		letter.processing_note = "Kept for the archive."
 		letter.save()
 		draft, bill = letter.purchase_invoice, self.bill()
 
@@ -186,7 +187,10 @@ class LinkTest(ClosingTestCase):
 
 		self.assertFalse(frappe.db.exists("Purchase Invoice", draft))
 		undo_close(letter.name)
-		self.assertEqual(self.letter_doc("inbox-1").status, "Ignored")
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual(letter.status, "Ignored")
+		self.assertTrue(letter.processing_note.startswith("Kept for the archive."))
+		self.assertIn(draft, letter.processing_note)
 
 	def test_the_document_itself_is_not_changed(self):
 		letter = self.waiting()

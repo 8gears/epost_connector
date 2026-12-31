@@ -10,9 +10,6 @@ required_apps = ["erpnext"]
 
 doctype_js = {"Purchase Invoice": "public/js/purchase_invoice.js"}
 
-after_install = "epost_connector.inbox.custom_fields.install"
-after_migrate = "epost_connector.inbox.custom_fields.install"
-
 # The doctypes a letter can be linked to: LINKABLE in inbox/documents.py.
 doc_events = {
 	doctype: {
@@ -21,6 +18,9 @@ doc_events = {
 	}
 	for doctype in ("Purchase Invoice", "Journal Entry", "Payment Entry")
 }
+
+after_install = "epost_connector.inbox.custom_fields.install"
+after_migrate = "epost_connector.inbox.custom_fields.install"
 
 scheduler_events = {
 	"hourly_long": [

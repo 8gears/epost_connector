@@ -303,6 +303,7 @@ class ClosedLetterIsLeftAloneTest(ClosingTestCase):
 
 	def test_process_again_review_and_the_draft_button(self):
 		names = self.each_closed()
+		logs = frappe.db.count("ePost Extraction Log")
 		with _returning(_invoice()), patch("frappe.enqueue"):
 			for name in names:
 				for attempt in (
@@ -313,6 +314,15 @@ class ClosedLetterIsLeftAloneTest(ClosingTestCase):
 				):
 					with self.assertRaisesRegex(frappe.ValidationError, "Undo that first"):
 						attempt()
+
+		self.assertEqual(frappe.db.count("ePost Extraction Log"), logs, "refused before the model reads")
+		self.assert_untouched(names)
+
+	def test_mark_as_done_does_not_replace_a_link(self):
+		names = self.each_closed()
+
+		self.assertEqual(mark_done(names), 0)
+		self.assertFalse(process_letter(frappe.get_doc("ePost Letter", names[0])))
 
 		self.assert_untouched(names)
 

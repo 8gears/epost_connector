@@ -62,11 +62,13 @@ result of processing is a draft Purchase Invoice, reviewed in ERPNext's own
 form. The letter carries only its pipeline state:
 
 `New` → `Downloaded` → `Waiting for Supplier` or `Needs Review` → `Drafted`, or
-`Not Bookable`, `Duplicate`, `Ignored`.
+`Not Bookable`, `Duplicate`, `Ignored`. A person can also close a letter as
+`Linked` or `Done`, see [Letters handled outside the pipeline](#letters-handled-outside-the-pipeline).
 
-`Drafted`, `Not Bookable`, `Duplicate` and `Ignored` are terminal. The sync
+`Drafted`, `Not Bookable`, `Duplicate`, `Ignored`, `Linked` and `Done` are terminal. The sync
 still refreshes their ePost metadata but never touches their pipeline state.
-**Process again** on the letter starts one over from extraction. The pipeline
+**Process again** on the letter starts one over from extraction, except a
+`Linked` or `Done` one, which has to be undone first. The pipeline
 never sets `Not Bookable` itself: what the model read may be wrong, so only a
 person confirms it.
 
@@ -195,7 +197,7 @@ waiting for a human; **Recent Syncs** is the last few runs.
 ![The ePost Letter list](docs/list-view.png)
 
 Status is a coloured indicator: New, Waiting for Supplier and Needs Review are orange,
-Downloaded blue, Drafted green, Not Bookable, Duplicate and Ignored grey. A letter whose last sync failed shows a red **Sync
+Downloaded blue, Drafted and Linked green, Not Bookable, Duplicate, Ignored and Done grey. A letter whose last sync failed shows a red **Sync
 Error** regardless of its status, because that is the one that needs a person.
 
 `Received At` is shown as an age; hover for the timestamp. `Document Types`
@@ -205,10 +207,10 @@ so "show me the invoices" is one click. Every row with a PDF gets a **PDF**
 button that opens the scan without leaving the list.
 
 **Quick Filters** holds the views worth having: To Review (Waiting for Supplier
-and Needs Review), Not Processed, Drafted, Not Bookable, Sync Errors,
-Everything. The default view hides `Ignored` letters, and *Everything* is how
-you get them back. Selecting letters and choosing **Mark as Not Bookable** or
-**Mark as Ignored** from the list Actions menu does it in bulk.
+and Needs Review), Not Processed, Drafted, Not Bookable, Linked or Done, Sync
+Errors, Everything. The default view hides `Ignored` letters, and *Everything* is how
+you get them back. Selecting letters and choosing **Mark as Not Bookable**,
+**Mark as Ignored** or **Mark as Done** from the list Actions menu does it in bulk.
 
 ### A letter
 
@@ -299,6 +301,36 @@ invoice is submitted:
 
 A reviewed letter skips the routing rules and the type checks: the person has
 decided.
+
+### Letters handled outside the pipeline
+
+Both are under *Actions* on the letter, and both have an **Undo** that brings
+back the status and note from before (`inbox/closing.py`).
+
+**Link to Existing Document** closes a letter whose bill was entered another
+way: a submitted Purchase Invoice, Journal Entry or Payment Entry. The dialog
+suggests matches, best evidence first: the same PDF, the same number, the same
+amount, a close date, a similar supplier. An amount alone counts only within 90
+days. Nothing is linked without a person choosing it. The letter becomes
+`Linked` and shows the document.
+
+- The document is not changed, and the letter's PDF is not attached to it.
+- One document may answer several letters, such as an invoice and its reminder.
+- A draft cannot be linked, because it books nothing yet.
+- If the pipeline had already drafted an invoice from the letter, that draft is
+  deleted after a confirmation. An undo then leads to `Needs Review`.
+- When the document is cancelled or deleted, the letter returns to `Needs
+  Review` and the Note says why.
+- The user needs write access to the letter and read access to the document.
+
+**Mark as Done** closes a letter that was dealt with and has no document, with
+an optional note. It differs from `Not Bookable`, which says that the paper is
+of a kind that is never booked, and from `Ignored`, which says that nobody needs
+to look at it.
+
+A closed letter is refused by *Process again*, *Review* and draft creation. When
+the same bill arrives in another letter (same issuer, number and amount), that
+letter becomes `Duplicate`.
 
 ### The draft Purchase Invoice is where review happens
 

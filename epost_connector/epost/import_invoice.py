@@ -60,6 +60,7 @@ def create_draft(letter: Any, supplier: str):
 	# ePost Letter — which a custom role can be given for triage alone — carries
 	# the right to create Purchase Invoices with it.
 	frappe.has_permission("Purchase Invoice", "create", throw=True)
+	letter.refuse_if_closed()
 
 	if letter.purchase_invoice and frappe.db.exists("Purchase Invoice", letter.purchase_invoice):
 		frappe.throw(

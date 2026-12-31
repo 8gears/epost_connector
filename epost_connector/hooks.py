@@ -13,6 +13,15 @@ doctype_js = {"Purchase Invoice": "public/js/purchase_invoice.js"}
 after_install = "epost_connector.inbox.custom_fields.install"
 after_migrate = "epost_connector.inbox.custom_fields.install"
 
+# The doctypes a letter can be linked to: LINKABLE in inbox/documents.py.
+doc_events = {
+	doctype: {
+		"on_cancel": "epost_connector.inbox.closing.release_letters",
+		"on_trash": "epost_connector.inbox.closing.release_letters",
+	}
+	for doctype in ("Purchase Invoice", "Journal Entry", "Payment Entry")
+}
+
 scheduler_events = {
 	"hourly_long": [
 		"epost_connector.epost.sync.scheduled_sync",

@@ -1,0 +1,464 @@
+"""Letters a person closes outside the pipeline: linked to a document, or done."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import frappe
+
+from epost_connector.epost.import_invoice import create_purchase_invoice
+from epost_connector.epost.sync import sync_letters
+from epost_connector.inbox.closing import link_document, mark_done, suggest_documents, undo_close
+from epost_connector.inbox.process import (
+	mark_not_bookable,
+	process,
+	process_letter,
+	retry_waiting,
+	review,
+)
+from epost_connector.tests.booking_fixtures import book_invoice, expense_accounts
+from epost_connector.tests.site_base import cost_center
+from epost_connector.tests.test_process import KNOWN, ProcessTestCase, _invoice, _returning
+
+UNKNOWN = "Closing Unknown Vendor GmbH"
+TRIAGE_USER = "epost-triage@example.com"
+TRIAGE_ROLE = "ePost Triage Test"
+
+
+class ClosingTestCase(ProcessTestCase):
+	def setUp(self) -> None:
+		super().setUp()
+		self.booked: list[tuple[str, str]] = []
+		# Runs before the base class removes the Suppliers these documents name.
+		self.addCleanup(self.remove_booked)
+
+	def remove_booked(self) -> None:
+		frappe.set_user("Administrator")
+		for doctype, name in self.booked:
+			if frappe.db.exists(doctype, name):
+				doc = frappe.get_doc(doctype, name)
+				if doc.docstatus == 1:
+					doc.cancel()
+				self.remove_ledger_rows(name)
+				frappe.delete_doc(doctype, name, force=True, ignore_permissions=True)
+		frappe.db.commit()
+
+	@staticmethod
+	def remove_ledger_rows(name: str) -> None:
+		"""Frappe gives a deleted invoice's number to the next one, which would inherit the rows."""
+		for ledger in ("GL Entry", "Payment Ledger Entry"):
+			frappe.db.delete(ledger, {"voucher_no": name})
+
+	def waiting(self, **values):
+		"""Every letter of the mock letterbox, stopped at `Waiting for Supplier`."""
+		with _returning(_invoice(vendor_name=UNKNOWN, **values)):
+			sync_letters()
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual(letter.status, "Waiting for Supplier")
+		return letter
+
+	def bill(self, amount: float = 108.1, number: str | None = None, date: str = "2024-05-02") -> str:
+		account = expense_accounts(self.company, 1)[0]
+		name = book_invoice(self.company, KNOWN, [(account, None, amount)], posting_date=date)
+		if number:
+			frappe.db.set_value("Purchase Invoice", name, "bill_no", number)
+		self.booked.append(("Purchase Invoice", name))
+		return name
+
+	def journal_entry(self, amount: float = 108.1) -> str:
+		debit, credit = expense_accounts(self.company, 2)
+		entry = frappe.new_doc("Journal Entry")
+		entry.update({"company": self.company, "posting_date": "2024-05-02"})
+		center = cost_center(self.company)
+		entry.append(
+			"accounts", {"account": debit, "debit_in_account_currency": amount, "cost_center": center}
+		)
+		entry.append(
+			"accounts", {"account": credit, "credit_in_account_currency": amount, "cost_center": center}
+		)
+		entry.insert(ignore_permissions=True)
+		entry.submit()
+		self.booked.append(("Journal Entry", entry.name))
+		return entry.name
+
+	def linked(self, **values):
+		letter = self.waiting(**values)
+		bill = self.bill()
+		link_document(letter.name, "Purchase Invoice", bill)
+		return self.letter_doc("inbox-1"), bill
+
+	def drafts(self) -> int:
+		return frappe.db.count("Purchase Invoice", {"docstatus": 0})
+
+	def triage_user(self) -> None:
+		"""May write letters, may read no accounting document."""
+		if not frappe.db.exists("Role", TRIAGE_ROLE):
+			frappe.get_doc({"doctype": "Role", "role_name": TRIAGE_ROLE}).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"parent": "ePost Letter",
+				"role": TRIAGE_ROLE,
+				"read": 1,
+				"write": 1,
+			}
+		).insert()
+		self.addCleanup(frappe.db.delete, "Custom DocPerm", {"parent": "ePost Letter"})
+		if not frappe.db.exists("User", TRIAGE_USER):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": TRIAGE_USER,
+					"first_name": "Triage",
+					"send_welcome_email": 0,
+					"roles": [{"role": TRIAGE_ROLE}],
+				}
+			).insert()
+		frappe.clear_cache(doctype="ePost Letter")
+		self.addCleanup(frappe.clear_cache, doctype="ePost Letter")
+
+
+class LinkTest(ClosingTestCase):
+	def test_linking_closes_the_letter_and_undo_restores_status_and_note(self):
+		before = self.waiting()
+		bill = self.bill()
+
+		link_document(before.name, "Purchase Invoice", bill)
+
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual(
+			(letter.status, letter.linked_doctype, letter.linked_document),
+			("Linked", "Purchase Invoice", bill),
+		)
+		self.assertIn(frappe.session.user, letter.processing_note)
+		self.assertFalse(letter.purchase_invoice)
+
+		undo_close(letter.name)
+
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual((letter.status, letter.processing_note), (before.status, before.processing_note))
+		self.assertFalse(letter.linked_document or letter.linked_doctype or letter.status_before)
+
+	def test_a_journal_entry_can_answer_a_letter(self):
+		letter = self.waiting()
+
+		link_document(letter.name, "Journal Entry", self.journal_entry())
+
+		self.assertEqual(self.letter_doc("inbox-1").status, "Linked")
+
+	def test_the_document_itself_is_not_changed(self):
+		letter = self.waiting()
+		bill = self.bill()
+		before = frappe.db.get_value("Purchase Invoice", bill, "modified")
+
+		link_document(letter.name, "Purchase Invoice", bill)
+
+		self.assertEqual(frappe.db.get_value("Purchase Invoice", bill, "modified"), before)
+		self.assertFalse(frappe.db.exists("File", {"attached_to_name": bill}))
+
+	def test_a_draft_a_cancelled_and_a_foreign_doctype_are_refused(self):
+		letter = self.waiting()
+		bill = self.bill()
+		for docstatus in (0, 2):
+			frappe.db.set_value("Purchase Invoice", bill, "docstatus", docstatus)
+			with self.assertRaisesRegex(frappe.ValidationError, "not submitted"):
+				link_document(letter.name, "Purchase Invoice", bill)
+		frappe.db.set_value("Purchase Invoice", bill, "docstatus", 1)
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot be linked"):
+			link_document(letter.name, "Supplier", self.supplier)
+
+		self.assertEqual(self.letter_doc("inbox-1").status, "Waiting for Supplier")
+
+	def test_one_document_answers_several_letters(self):
+		self.waiting()
+		bill = self.bill()
+		names = frappe.get_all("ePost Letter", filters={"status": "Waiting for Supplier"}, pluck="name")[:2]
+
+		for name in names:
+			link_document(name, "Purchase Invoice", bill)
+
+		self.assertEqual(frappe.db.count("ePost Letter", {"linked_document": bill}), 2)
+
+	def test_the_pipelines_own_draft_is_deleted_only_on_request(self):
+		with _returning(_invoice()):
+			sync_letters()
+		letter = self.letter_doc("inbox-1")
+		draft, bill = letter.purchase_invoice, self.bill()
+		self.assertEqual(letter.status, "Drafted")
+
+		with self.assertRaisesRegex(frappe.ValidationError, draft):
+			link_document(letter.name, "Purchase Invoice", bill)
+		self.assertTrue(frappe.db.exists("Purchase Invoice", draft))
+
+		link_document(letter.name, "Purchase Invoice", bill, replace_draft=1)
+
+		self.assertFalse(frappe.db.exists("Purchase Invoice", draft))
+		self.assertFalse(self.letter_doc("inbox-1").purchase_invoice)
+		undo_close(letter.name)
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual(letter.status, "Needs Review")
+		self.assertIn(draft, letter.processing_note)
+
+
+class LostDocumentTest(ClosingTestCase):
+	def assert_released(self, word: str, bill: str) -> None:
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual(letter.status, "Needs Review")
+		self.assertIn(bill, letter.processing_note)
+		self.assertIn(word, letter.processing_note)
+		self.assertFalse(letter.linked_document)
+
+	def test_cancelling_the_document_reopens_the_letter(self):
+		_letter, bill = self.linked()
+
+		frappe.get_doc("Purchase Invoice", bill).cancel()
+
+		self.assert_released("cancelled", bill)
+
+	def test_deleting_the_document_reopens_the_letter_and_is_not_blocked_by_it(self):
+		_letter, bill = self.linked()
+		# As a cancel that never ran the hooks leaves it; `delete_doc` refuses a submitted one.
+		frappe.db.set_value("Purchase Invoice", bill, "docstatus", 2)
+		self.remove_ledger_rows(bill)
+
+		frappe.delete_doc("Purchase Invoice", bill)
+
+		self.assertFalse(frappe.db.exists("Purchase Invoice", bill))
+		self.assert_released("deleted", bill)
+
+	def test_cancelling_an_unrelated_document_leaves_the_letter(self):
+		letter, bill = self.linked()
+
+		frappe.get_doc("Purchase Invoice", self.bill()).cancel()
+
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual((letter.status, letter.linked_document), ("Linked", bill))
+
+
+class DoneTest(ClosingTestCase):
+	def test_done_keeps_the_note_and_undo_restores_the_letter(self):
+		before = self.waiting()
+
+		self.assertEqual(mark_done([before.name], note="Paid in cash"), 1)
+
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual(letter.status, "Done")
+		self.assertIn("Paid in cash", letter.processing_note)
+		self.assertIn(frappe.session.user, letter.processing_note)
+
+		undo_close(letter.name)
+
+		letter = self.letter_doc("inbox-1")
+		self.assertEqual((letter.status, letter.processing_note), (before.status, before.processing_note))
+
+	def test_the_note_is_optional(self):
+		letter = self.waiting()
+
+		mark_done(letter.name)
+
+		self.assertTrue(self.letter_doc("inbox-1").processing_note.endswith("."))
+
+	def test_a_finished_letter_is_left_as_it_is(self):
+		with _returning(_invoice()):
+			sync_letters()
+
+		self.assertEqual(mark_done([self.letter_doc("inbox-1").name]), 0)
+		self.assertEqual(self.letter_doc("inbox-1").status, "Drafted")
+
+	def test_undo_refuses_a_letter_nobody_closed(self):
+		letter = self.waiting()
+
+		with self.assertRaises(frappe.ValidationError):
+			undo_close(letter.name)
+
+
+class ClosedLetterIsLeftAloneTest(ClosingTestCase):
+	"""Each path that could take a closed letter further, on both statuses."""
+
+	def each_closed(self):
+		self.waiting()
+		names = frappe.get_all("ePost Letter", filters={"status": "Waiting for Supplier"}, pluck="name")
+		link_document(names[0], "Purchase Invoice", self.bill())
+		mark_done([names[1]])
+		return names[:2]
+
+	def assert_untouched(self, names: list[str]) -> None:
+		statuses = [frappe.db.get_value("ePost Letter", name, "status") for name in names]
+		self.assertEqual(statuses, ["Linked", "Done"])
+		self.assertEqual(frappe.db.count("Purchase Invoice", {"epost_letter": ("in", names)}), 0)
+
+	def test_the_sync_and_the_supplier_retry(self):
+		names = self.each_closed()
+		frappe.get_doc(
+			{"doctype": "Supplier Alias", "alias_name": UNKNOWN, "supplier": self.supplier}
+		).insert(ignore_permissions=True)
+
+		with _returning(_invoice(vendor_name=UNKNOWN)):
+			retry_waiting()
+			sync_letters()
+
+		# The retry did run: the letters nobody closed are drafted.
+		self.assertGreater(self.drafts(), 0)
+		self.assert_untouched(names)
+
+	def test_process_again_review_and_the_draft_button(self):
+		names = self.each_closed()
+		with _returning(_invoice()), patch("frappe.enqueue"):
+			for name in names:
+				for attempt in (
+					lambda name=name: process(name, force=1),
+					lambda name=name: process_letter(frappe.get_doc("ePost Letter", name), force=True),
+					lambda name=name: review(name, document_kind="Invoice", supplier=self.supplier),
+					lambda name=name: create_purchase_invoice(name, supplier=self.supplier),
+				):
+					with self.assertRaisesRegex(frappe.ValidationError, "Undo that first"):
+						attempt()
+
+		self.assert_untouched(names)
+
+	def test_mark_as_not_bookable_and_a_plain_save(self):
+		names = self.each_closed()
+
+		self.assertEqual(mark_not_bookable(names), 0)
+		for name in names:
+			for status in ("Ignored", "Needs Review"):
+				letter = frappe.get_doc("ePost Letter", name)
+				letter.status = status
+				with self.assertRaisesRegex(frappe.ValidationError, "Undo"):
+					letter.save()
+
+		self.assert_untouched(names)
+
+	def test_a_plain_save_cannot_close_a_letter_past_the_checks(self):
+		letter = self.waiting()
+		bill = self.bill()
+		for values in (
+			{"status": "Done"},
+			{"status": "Linked", "linked_doctype": "Purchase Invoice", "linked_document": bill},
+			{"status_before": "Drafted"},
+		):
+			letter = self.letter_doc("inbox-1")
+			letter.update(values)
+			with self.assertRaisesRegex(frappe.ValidationError, "Undo"):
+				letter.save()
+
+	def test_a_run_that_read_the_letter_before_it_was_closed_cannot_overwrite_it(self):
+		self.waiting()
+		stale = self.letter_doc("inbox-1")
+		stale.supplier = self.supplier
+		mark_done([stale.name])
+
+		with _returning(_invoice()), self.assertRaises(frappe.TimestampMismatchError):
+			process_letter(stale)
+
+		self.assertEqual(self.letter_doc("inbox-1").status, "Done")
+		self.assertEqual(frappe.db.count("Purchase Invoice", {"epost_letter": stale.name}), 0)
+
+
+class SameBillTwiceTest(ClosingTestCase):
+	"""The bill arrives again after a person closed the first letter."""
+
+	def close_first_and_process_second(self, close, **second) -> str:
+		self.waiting()
+		first, other = frappe.get_all(
+			"ePost Letter", filters={"status": "Waiting for Supplier"}, pluck="name", limit=2
+		)
+		close(first)
+		number = frappe.db.get_value("ePost Extraction Log", {"letter": first}, "invoice_number")
+		letter = frappe.get_doc("ePost Letter", other)
+		frappe.db.set_value(
+			"ePost Extraction Log", letter.extraction_log, {"invoice_number": number, **second}
+		)
+		letter.db_set("supplier", self.supplier)
+		process_letter(letter)
+		return letter.status
+
+	def test_the_second_letter_is_a_duplicate_when_the_first_is_linked_to_a_journal_entry(self):
+		entry = self.journal_entry()
+
+		status = self.close_first_and_process_second(lambda name: link_document(name, "Journal Entry", entry))
+
+		self.assertEqual((status, self.drafts()), ("Duplicate", 0))
+
+	def test_the_second_letter_is_a_duplicate_when_the_first_is_done(self):
+		status = self.close_first_and_process_second(lambda name: mark_done([name]))
+
+		self.assertEqual((status, self.drafts()), ("Duplicate", 0))
+
+	def test_another_instalment_under_the_same_number_is_not_a_duplicate(self):
+		status = self.close_first_and_process_second(lambda name: mark_done([name]), gross_amount=216.2)
+
+		self.assertEqual(status, "Drafted")
+
+
+class PermissionTest(ClosingTestCase):
+	def test_the_document_must_be_readable(self):
+		letter = self.waiting()
+		bill = self.bill()
+		self.triage_user()
+
+		with self.set_user(TRIAGE_USER):
+			self.assertEqual(suggest_documents(letter.name), [])
+			with self.assertRaises(frappe.PermissionError):
+				link_document(letter.name, "Purchase Invoice", bill)
+			# The same user may do what needs no document: the refusal is about the bill.
+			self.assertEqual(mark_done([letter.name]), 1)
+
+	def test_the_letter_must_be_writable(self):
+		letter = self.waiting()
+		bill = self.bill()
+		mark_done([letter.name])
+
+		with self.set_user("Guest"):
+			for attempt in (
+				lambda: link_document(letter.name, "Purchase Invoice", bill),
+				lambda: mark_done([letter.name]),
+				lambda: undo_close(letter.name),
+				lambda: suggest_documents(letter.name),
+			):
+				with self.assertRaises(frappe.PermissionError):
+					attempt()
+
+
+class SuggestionTest(ClosingTestCase):
+	def test_stronger_evidence_comes_first(self):
+		letter = self.waiting()
+		by_amount = self.bill()
+		by_number = self.bill(amount=50, number=letter.letter_id)
+		by_file = self.bill(amount=60)
+		frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_url": letter.file,
+				"file_name": "bill.pdf",
+				"attached_to_doctype": "Purchase Invoice",
+				"attached_to_name": by_file,
+				"is_private": 1,
+			}
+		).insert(ignore_permissions=True)
+		self.bill(amount=999)
+
+		found = suggest_documents(letter.name)
+
+		self.assertEqual([row["name"] for row in found], [by_file, by_number, by_amount])
+		self.assertIn("file", found[0]["evidence"])
+		self.assertIn("number", found[1]["evidence"])
+		self.assertEqual(found[2]["evidence"], ["amount", "date"])
+
+	def test_an_amount_alone_counts_only_near_the_letters_date(self):
+		letter = self.waiting()
+		self.bill(date="2024-11-20")
+
+		self.assertEqual(suggest_documents(letter.name), [])
+
+	def test_a_journal_entry_is_found_and_says_how_many_letters_it_has(self):
+		self.waiting()
+		entry = self.journal_entry()
+		first, other = frappe.get_all(
+			"ePost Letter", filters={"status": "Waiting for Supplier"}, pluck="name", limit=2
+		)
+		link_document(first, "Journal Entry", entry)
+
+		found = suggest_documents(other)
+
+		self.assertEqual([(row["name"], row["letters"]) for row in found], [(entry, 1)])

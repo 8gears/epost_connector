@@ -7,6 +7,8 @@ const STATUS_COLORS = {
 	"Not Bookable": "gray",
 	Duplicate: "gray",
 	Ignored: "gray",
+	Linked: "green",
+	Done: "gray",
 };
 
 // The views a bookkeeper actually works from, offered under a Quick Filters
@@ -17,6 +19,7 @@ const QUICK_FILTERS = {
 	"Not Processed": [["status", "in", ["New", "Downloaded"]]],
 	Drafted: [["status", "=", "Drafted"]],
 	"Not Bookable": [["status", "in", ["Not Bookable", "Duplicate"]]],
+	"Linked or Done": [["status", "in", ["Linked", "Done"]]],
 	"Sync Errors": [["sync_error", "is", "set"]],
 };
 
@@ -74,6 +77,7 @@ frappe.listview_settings["ePost Letter"] = {
 
 		listview.page.add_action_item(__("Mark as Not Bookable"), () => bulk_not_bookable(listview));
 		listview.page.add_action_item(__("Mark as Ignored"), () => bulk_ignore(listview));
+		listview.page.add_action_item(__("Mark as Done"), () => bulk_done(listview));
 	},
 };
 
@@ -123,6 +127,29 @@ function bulk_ignore(listview) {
 				})
 				.then(() => listview.refresh());
 		}
+	);
+}
+
+function bulk_done(listview) {
+	const names = listview.get_checked_items(true);
+	if (!names.length) {
+		return;
+	}
+
+	frappe.prompt(
+		{
+			fieldname: "note",
+			fieldtype: "Data",
+			label: __("Note"),
+			description: __("Optional, written on each letter. Letters already finished are left as they are."),
+		},
+		({ note }) =>
+			frappe.xcall("epost_connector.inbox.closing.mark_done", { names, note }).then((done) => {
+				frappe.show_alert({ message: __("{0} letters marked as done.", [done]), indicator: "green" });
+				listview.refresh();
+			}),
+		__("Mark {0} Letters as Done", [names.length]),
+		__("Mark as Done")
 	);
 }
 

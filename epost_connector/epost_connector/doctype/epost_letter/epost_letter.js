@@ -268,62 +268,66 @@ const EVIDENCE = {
 };
 
 function link_document(frm) {
-	frappe
-		.xcall("epost_connector.inbox.closing.suggest_documents", { letter_name: frm.doc.name })
-		.then((found) => {
-			const has_draft = frm.doc.status === "Drafted";
-			const dialog = new frappe.ui.Dialog({
-				title: __("Link to Existing Document"),
-				size: "large",
-				fields: [
-					{ fieldname: "suggestions", fieldtype: "HTML", options: suggestions_html(found) },
-					{
-						fieldname: "document_type",
-						fieldtype: "Select",
-						label: __("Document Type"),
-						options: LINKABLE,
-						default: LINKABLE[0],
-						reqd: 1,
-						onchange: () => dialog && dialog.set_value("document_name", null),
-					},
-					{
-						fieldname: "document_name",
-						fieldtype: "Dynamic Link",
-						label: __("Document"),
-						options: "document_type",
-						reqd: 1,
-						get_query: () => ({ filters: { docstatus: 1 } }),
-						description: has_draft
-							? __("The draft {0} made from this letter will be deleted.", [
-									frappe.utils.escape_html(frm.doc.purchase_invoice),
-							  ])
-							: __("Only submitted documents. The document itself is not changed."),
-					},
-				],
-				primary_action_label: has_draft ? __("Delete Draft and Link") : __("Link"),
-				primary_action: ({ document_type, document_name }) =>
-					frappe
-						.xcall("epost_connector.inbox.closing.link_document", {
-							letter_name: frm.doc.name,
-							document_type,
-							document_name,
-							replace_draft: has_draft ? 1 : 0,
-						})
-						.then(() => {
-							dialog.hide();
-							frm.reload_doc();
-						}),
-			});
-			dialog.$wrapper.on("click", "[data-suggestion]", (event) => {
-				event.preventDefault();
-				const row = found[event.currentTarget.dataset.suggestion];
-				// In this order: changing the type clears the document.
-				dialog
-					.set_value("document_type", row.doctype)
-					.then(() => dialog.set_value("document_name", row.name));
-			});
-			dialog.show();
+	const invoice = frm.doc.purchase_invoice;
+	Promise.all([
+		frappe.xcall("epost_connector.inbox.closing.suggest_documents", { letter_name: frm.doc.name }),
+		invoice ? frappe.db.get_value("Purchase Invoice", invoice, "docstatus") : null,
+	]).then(([found, r]) => {
+		const has_draft = Boolean(r && r.message && r.message.docstatus === 0);
+		// Declared first: setting the default type can fire onchange before `new` returns.
+		let dialog = null;
+		dialog = new frappe.ui.Dialog({
+			title: __("Link to Existing Document"),
+			size: "large",
+			fields: [
+				{ fieldname: "suggestions", fieldtype: "HTML", options: suggestions_html(found) },
+				{
+					fieldname: "document_type",
+					fieldtype: "Select",
+					label: __("Document Type"),
+					options: LINKABLE,
+					default: LINKABLE[0],
+					reqd: 1,
+					onchange: () => dialog && dialog.set_value("document_name", null),
+				},
+				{
+					fieldname: "document_name",
+					fieldtype: "Dynamic Link",
+					label: __("Document"),
+					options: "document_type",
+					reqd: 1,
+					get_query: () => ({ filters: { docstatus: 1 } }),
+					description: has_draft
+						? __("The draft {0} made from this letter will be deleted.", [
+								frappe.utils.escape_html(invoice),
+						  ])
+						: __("Only submitted documents. The document itself is not changed."),
+				},
+			],
+			primary_action_label: has_draft ? __("Delete Draft and Link") : __("Link"),
+			primary_action: ({ document_type, document_name }) =>
+				frappe
+					.xcall("epost_connector.inbox.closing.link_document", {
+						letter_name: frm.doc.name,
+						document_type,
+						document_name,
+						replace_draft: has_draft ? 1 : 0,
+					})
+					.then(() => {
+						dialog.hide();
+						frm.reload_doc();
+					}),
 		});
+		dialog.$wrapper.on("click", "[data-suggestion]", (event) => {
+			event.preventDefault();
+			const row = found[event.currentTarget.dataset.suggestion];
+			// In this order: changing the type clears the document.
+			dialog
+				.set_value("document_type", row.doctype)
+				.then(() => dialog.set_value("document_name", row.name));
+		});
+		dialog.show();
+	});
 }
 
 function suggestions_html(found) {

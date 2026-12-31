@@ -70,7 +70,7 @@ def same_bill_closed(letter: Any, log: Any) -> Any:
 	check on Purchase Invoices finds nothing. The amount has to agree because a
 	tax office sends every instalment under one number.
 	"""
-	if not log.invoice_number:
+	if not log.invoice_number or not flt(log.gross_amount):
 		return None
 	closed = {
 		row.extraction_log: row
@@ -89,10 +89,12 @@ def same_bill_closed(letter: Any, log: Any) -> Any:
 	twins = frappe.get_all(
 		LOG,
 		filters={"name": ("in", list(closed)), "invoice_number": log.invoice_number},
-		fields=["name", "vendor_name", "vendor_tax_id", "gross_amount"],
+		fields=["name", "vendor_name", "vendor_tax_id", "gross_amount", "currency"],
 	)
 	for twin in twins:
-		if flt(twin.gross_amount, 2) == flt(log.gross_amount, 2) and _same_issuer(twin, log):
+		same_amount = flt(twin.gross_amount, 2) == flt(log.gross_amount, 2)
+		same_currency = not (twin.currency and log.currency) or twin.currency == log.currency
+		if same_amount and same_currency and _same_issuer(twin, log):
 			return closed[twin.name]
 	return None
 
@@ -121,8 +123,11 @@ def _conditions(spec: dict, log: Any, files: set[str]) -> list[list]:
 	conditions: list[list] = []
 	if files:
 		conditions.append(["name", "in", sorted(files)])
-	if len(matching.compact(log.invoice_number)) >= MIN_NUMBER_LENGTH:
-		conditions += [[field, "like", f"%{log.invoice_number.strip()}%"] for field in spec["numbers"]]
+	number = matching.compact(log.invoice_number)
+	if len(number) >= MIN_NUMBER_LENGTH:
+		# Finds the number however it is spaced or dashed; `_judge` compares it exactly.
+		pattern = f"%{'%'.join(number)}%"
+		conditions += [[field, "like", pattern] for field in spec["numbers"]]
 	amount = abs(flt(log.gross_amount))
 	if amount:
 		for field in spec["amounts"]:
@@ -136,12 +141,13 @@ def _judge(doctype: str, row: Any, letter: Any, log: Any, files: set[str]) -> di
 	number = matching.compact(log.invoice_number)
 	amount = abs(flt(log.gross_amount))
 	days = _days_apart(row, spec["dates"], log.invoice_date or letter.received_at)
+	matched = [flt(row[f]) for f in spec["amounts"] if _same_amount(row[f], amount)]
 	evidence = []
 	if row.name in files:
 		evidence.append("file")
 	if len(number) >= MIN_NUMBER_LENGTH and any(matching.compact(row[f]) == number for f in spec["numbers"]):
 		evidence.append("number")
-	if amount and any(abs(abs(flt(row[f])) - amount) <= AMOUNT_TOLERANCE + 0.001 for f in spec["amounts"]):
+	if matched:
 		evidence.append("amount")
 	if not evidence or (evidence == ["amount"] and days > FAR_DAYS):
 		return None
@@ -156,11 +162,16 @@ def _judge(doctype: str, row: Any, letter: Any, log: Any, files: set[str]) -> di
 		"party": row[spec["party"]],
 		"number": next((row[f] for f in spec["numbers"] if row[f]), None),
 		"date": next((row[f] for f in spec["dates"] if row[f]), None),
-		"amount": flt(row[spec["amounts"][0]]),
+		"amount": matched[0] if matched else flt(row[spec["amounts"][0]]),
 		"evidence": evidence,
 		"score": sum(WEIGHTS[e] for e in evidence),
 		"days": days,
 	}
+
+
+def _same_amount(value: Any, amount: float) -> bool:
+	# The extra tenth of a cent absorbs float noise at the edge of the tolerance.
+	return bool(amount) and abs(abs(flt(value)) - amount) <= AMOUNT_TOLERANCE + 0.001
 
 
 def _days_apart(row: Any, fields: tuple[str, ...], on: Any) -> int:

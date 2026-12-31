@@ -34,7 +34,8 @@ class ClosingTestCase(ProcessTestCase):
 
 	def remove_booked(self) -> None:
 		frappe.set_user("Administrator")
-		for doctype, name in self.booked:
+		# Payments before the bills they pay.
+		for doctype, name in reversed(self.booked):
 			if frappe.db.exists(doctype, name):
 				doc = frappe.get_doc(doctype, name)
 				if doc.docstatus == 1:
@@ -79,6 +80,19 @@ class ClosingTestCase(ProcessTestCase):
 		entry.insert(ignore_permissions=True)
 		entry.submit()
 		self.booked.append(("Journal Entry", entry.name))
+		return entry.name
+
+	def payment(self, bill: str) -> str:
+		from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+		cash = frappe.db.get_value(
+			"Account", {"company": self.company, "account_type": "Cash", "is_group": 0}, "name"
+		)
+		entry = get_payment_entry("Purchase Invoice", bill, bank_account=cash)
+		entry.update({"posting_date": "2024-05-03", "reference_no": "P-1", "reference_date": "2024-05-03"})
+		entry.insert(ignore_permissions=True)
+		entry.submit()
+		self.booked.append(("Payment Entry", entry.name))
 		return entry.name
 
 	def linked(self, **values):
@@ -145,6 +159,34 @@ class LinkTest(ClosingTestCase):
 		link_document(letter.name, "Journal Entry", self.journal_entry())
 
 		self.assertEqual(self.letter_doc("inbox-1").status, "Linked")
+
+	def test_a_payment_can_answer_a_letter_and_its_cancel_reopens_it(self):
+		letter = self.waiting()
+		payment = self.payment(self.bill())
+		found = [row["name"] for row in suggest_documents(letter.name)]
+		self.assertIn(payment, found)
+
+		link_document(letter.name, "Payment Entry", payment)
+
+		self.assertEqual(self.letter_doc("inbox-1").status, "Linked")
+		frappe.get_doc("Payment Entry", payment).cancel()
+		self.assertEqual(self.letter_doc("inbox-1").status, "Needs Review")
+
+	def test_the_draft_of_an_ignored_letter_is_not_left_behind(self):
+		with _returning(_invoice()):
+			sync_letters()
+		letter = self.letter_doc("inbox-1")
+		letter.status = "Ignored"
+		letter.save()
+		draft, bill = letter.purchase_invoice, self.bill()
+
+		with self.assertRaisesRegex(frappe.ValidationError, draft):
+			link_document(letter.name, "Purchase Invoice", bill)
+		link_document(letter.name, "Purchase Invoice", bill, replace_draft=1)
+
+		self.assertFalse(frappe.db.exists("Purchase Invoice", draft))
+		undo_close(letter.name)
+		self.assertEqual(self.letter_doc("inbox-1").status, "Ignored")
 
 	def test_the_document_itself_is_not_changed(self):
 		letter = self.waiting()
@@ -400,6 +442,21 @@ class SameBillTwiceTest(ClosingTestCase):
 
 		self.assertEqual(status, "Drafted")
 
+	def test_another_currency_is_not_a_duplicate(self):
+		status = self.close_first_and_process_second(lambda name: mark_done([name]), currency="EUR")
+
+		self.assertEqual(status, "Drafted")
+
+	def test_two_letters_without_a_total_are_not_taken_for_one_bill(self):
+		def close(name):
+			log = frappe.db.get_value("ePost Letter", name, "extraction_log")
+			frappe.db.set_value("ePost Extraction Log", log, "gross_amount", 0)
+			mark_done([name])
+
+		status = self.close_first_and_process_second(close, gross_amount=0, net_amount=200)
+
+		self.assertEqual(status, "Drafted")
+
 
 class PermissionTest(ClosingTestCase):
 	def test_the_document_must_be_readable(self):
@@ -460,6 +517,14 @@ class SuggestionTest(ClosingTestCase):
 		self.bill(date="2024-11-20")
 
 		self.assertEqual(suggest_documents(letter.name), [])
+
+	def test_a_number_is_found_however_it_is_written(self):
+		letter = self.waiting()
+		frappe.db.set_value("ePost Extraction Log", letter.extraction_log, "invoice_number", "12-754.178")
+		bill = self.bill(amount=50, number="12 754 178")
+		self.bill(amount=50, number="12 754 1789")
+
+		self.assertEqual([row["name"] for row in suggest_documents(letter.name)], [bill])
 
 	def test_a_journal_entry_is_found_and_says_how_many_letters_it_has(self):
 		self.waiting()

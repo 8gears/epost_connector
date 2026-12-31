@@ -43,8 +43,7 @@ def link_document(letter_name: str, document_type: str, document_name: str, repl
 	letter = _writable(letter_name)
 	letter.refuse_if_closed()
 	_check_target(document_type, document_name)
-	if letter.status == "Drafted":
-		_give_up_draft(letter, cint(replace_draft))
+	_give_up_draft(letter, cint(replace_draft))
 
 	_close(
 		letter,
@@ -126,7 +125,10 @@ def _check_target(document_type: str, document_name: str) -> None:
 
 
 def _give_up_draft(letter: Any, confirmed: int) -> None:
-	"""The pipeline's own draft would book the bill a second time, so it goes first."""
+	"""The pipeline's own draft would book the bill a second time, so it goes first.
+
+	Whatever the letter's status: ignoring a drafted letter leaves its draft.
+	"""
 	invoice = linked_invoice(letter)
 	if not invoice or invoice.docstatus == 2:
 		return
@@ -135,8 +137,9 @@ def _give_up_draft(letter: Any, confirmed: int) -> None:
 	if not confirmed:
 		frappe.throw(_("This letter has the draft {0}, which must be deleted first.").format(invoice.name))
 	delete_draft(letter, invoice)
-	# The draft cannot be brought back, so an undo leads to a review, not to `Drafted`.
-	letter.status = "Needs Review"
+	if letter.status == "Drafted":
+		# The draft cannot be brought back, so an undo leads to a review.
+		letter.status = "Needs Review"
 	letter.processing_note = _("Draft {0} was deleted when the letter was linked.").format(invoice.name)
 
 

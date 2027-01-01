@@ -112,8 +112,9 @@ def _missing(doc) -> list[str]:
 
 def normalize(bill_no: str | None) -> str:
 	"""A supplier's number as compared: NFKC, no invisible format characters, trimmed, case folded."""
-	text = unicodedata.normalize("NFKC", bill_no or "")
-	return "".join(c for c in text if unicodedata.category(c) != "Cf").strip().casefold()
+	# Format characters first: one between a letter and its combining mark would block NFKC composing them.
+	visible = "".join(c for c in bill_no or "" if unicodedata.category(c) != "Cf")
+	return unicodedata.normalize("NFKC", visible).strip().casefold()
 
 
 def find_same_number(

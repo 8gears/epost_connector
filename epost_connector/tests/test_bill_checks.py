@@ -162,9 +162,15 @@ class TestBillChecks(ImportTestCase):
 	def test_invisible_and_compatibility_characters_do_not_make_a_new_number(self):
 		first = self.bill(bill_no="R-1")
 		first.submit()
-		for twin in ("R\u200b-1", "\ufeffR-1", "R\u00ad-1", "\uff32-\uff11"):
+		for twin in ("R\u200b-1", "\ufeffR-1", "R\u00ad-1", "\uff32-\uff11", "R-1\u200b"):
 			with self.assertRaisesRegex(DuplicateBillNoError, first.name, msg=repr(twin)):
 				self.bill(bill_no=twin).submit()
+
+	def test_a_format_character_inside_a_composed_letter_does_not_make_a_new_number(self):
+		first = self.bill(bill_no="R-\u00c51")
+		first.submit()
+		with self.assertRaisesRegex(DuplicateBillNoError, first.name):
+			self.bill(bill_no="R-A\u200b\u030a1").submit()
 
 	def test_the_same_number_passes_for_another_supplier_or_another_year(self):
 		self.bill().submit()

@@ -287,22 +287,30 @@ class LostDocumentTest(ClosingTestCase):
 		letter = self.letter_doc("inbox-1")
 		self.assertEqual((letter.status, letter.linked_document), ("Linked", bill))
 
-	def test_a_letter_closed_another_way_during_the_cancel_keeps_the_newer_decision(self):
-		letter, bill = self.linked()
-		get_all = frappe.get_all
+	def test_a_letter_linked_after_the_cancel_began_is_released_too(self):
+		"""With a second connection: the cancel's own snapshot does not show the link."""
+		letter = self.waiting()
+		frappe.db.commit()
+		frappe.db.count("ePost Letter")
+		cancelling = frappe.local.db
+		frappe.connect(site=frappe.local.site, set_admin_as_user=False)
+		try:
+			frappe.db.set_value(
+				"ePost Letter",
+				letter.name,
+				{"status": "Linked", "linked_doctype": "Purchase Invoice", "linked_document": "LATE-1"},
+			)
+			frappe.db.commit()
+		finally:
+			frappe.db.close()
+			frappe.local.db = cancelling
 
-		def then_closed_differently(doctype, *args, **kwargs):
-			rows = get_all(doctype, *args, **kwargs)
-			if doctype == "ePost Letter" and kwargs.get("filters", {}).get("linked_document") == bill:
-				with patch("frappe.get_all", get_all):
-					undo_close(letter.name)
-					mark_done([letter.name])
-			return rows
+		release_letters(frappe._dict(doctype="Purchase Invoice", name="LATE-1"), "on_cancel")
 
-		with patch("frappe.get_all", then_closed_differently):
-			release_letters(frappe.get_doc("Purchase Invoice", bill), "on_cancel")
-
-		self.assertEqual(self.letter_doc("inbox-1").status, "Done")
+		self.assertEqual(
+			frappe.db.get_value("ePost Letter", letter.name, ["status", "linked_document"], for_update=True),
+			("Needs Review", None),
+		)
 
 
 class DoneTest(ClosingTestCase):

@@ -89,11 +89,15 @@ def release_letters(doc: Any, method: str | None = None) -> None:
 	On delete this runs before Frappe looks for links to the document, so a letter
 	never stands in the way of the delete.
 	"""
-	names = frappe.get_all(
+	# A locking read: a plain one sees the state from when the cancel began, and would
+	# miss a letter linked since then.
+	names = frappe.db.get_values(
 		DOCTYPE,
-		filters={"status": "Linked", "linked_doctype": doc.doctype, "linked_document": doc.name},
-		pluck="name",
+		{"status": "Linked", "linked_doctype": doc.doctype, "linked_document": doc.name},
+		"name",
 		order_by="name",
+		for_update=True,
+		pluck=True,
 	)
 	reason = (
 		_("{0} {1}, which this letter was linked to, was deleted.")
@@ -102,10 +106,6 @@ def release_letters(doc: Any, method: str | None = None) -> None:
 	).format(_(doc.doctype), doc.name)
 	for name in names:
 		letter = frappe.get_doc(DOCTYPE, name, for_update=True)
-		# Someone may have closed the letter another way before the lock was held.
-		link = (letter.status, letter.linked_doctype, letter.linked_document)
-		if link != ("Linked", doc.doctype, doc.name):
-			continue
 		_reopen(letter, "Needs Review", " ".join(filter(None, (reason, letter.note_before))))
 
 

@@ -33,8 +33,13 @@ STATUS_RANK = {
 	"Not Bookable": 3,
 	"Duplicate": 3,
 	"Ignored": 3,
+	"Linked": 3,
+	"Done": 3,
 }
-TERMINAL_STATUSES = {"Drafted", "Not Bookable", "Duplicate", "Ignored"}
+#: Closed by a person outside the pipeline (`inbox/closing.py`). Not even a
+#: forced run reopens them; only their own undo does.
+CLOSED_BY_PERSON = {"Linked", "Done"}
+TERMINAL_STATUSES = {"Drafted", "Not Bookable", "Duplicate", "Ignored"} | CLOSED_BY_PERSON
 
 
 def scheduled_sync() -> dict | None:

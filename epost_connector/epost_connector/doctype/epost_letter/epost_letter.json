@@ -31,6 +31,10 @@
   "processing_note",
   "processing_column",
   "purchase_invoice",
+  "linked_doctype",
+  "linked_document",
+  "status_before",
+  "note_before",
   "extraction_log",
   "reviewed",
   "not_duplicate",
@@ -89,7 +93,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
-   "options": "New\nDownloaded\nWaiting for Supplier\nNeeds Review\nDrafted\nNot Bookable\nDuplicate\nIgnored",
+   "options": "New\nDownloaded\nWaiting for Supplier\nNeeds Review\nDrafted\nNot Bookable\nDuplicate\nIgnored\nLinked\nDone",
    "reqd": 1
   },
   {
@@ -198,6 +202,39 @@
    "read_only": 1
   },
   {
+   "depends_on": "linked_document",
+   "fieldname": "linked_doctype",
+   "fieldtype": "Select",
+   "label": "Linked Document Type",
+   "options": "\nPurchase Invoice\nJournal Entry\nPayment Entry",
+   "read_only": 1
+  },
+  {
+   "depends_on": "linked_document",
+   "description": "The document that books this letter, chosen by a person. Several letters may name the same one.",
+   "fieldname": "linked_document",
+   "fieldtype": "Dynamic Link",
+   "label": "Linked Document",
+   "options": "linked_doctype",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "description": "What Undo goes back to.",
+   "fieldname": "status_before",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Status Before Closing",
+   "read_only": 1
+  },
+  {
+   "fieldname": "note_before",
+   "fieldtype": "Small Text",
+   "hidden": 1,
+   "label": "Note Before Closing",
+   "read_only": 1
+  },
+  {
    "fieldname": "extraction_log",
    "fieldtype": "Link",
    "label": "Extraction Log",
@@ -242,7 +279,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-09-30 19:00:00.000000",
+ "modified": "2026-12-31 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "ePost Connector",
  "name": "ePost Letter",

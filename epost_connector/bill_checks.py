@@ -147,11 +147,9 @@ def find_same_number(
 		return None
 
 	dates = {}
-	year = posting_date and get_fiscal_year(
-		posting_date, company=company, as_dict=True, raise_on_missing=False
-	)
+	year = fiscal_year_dates(company, posting_date)
 	if year:
-		dates["posting_date"] = ("between", [year.year_start_date, year.year_end_date])
+		dates["posting_date"] = ("between", year)
 	if bill_date:
 		dates["bill_date"] = getdate(bill_date)
 
@@ -167,6 +165,29 @@ def find_same_number(
 		fields=["name", "bill_no", "is_return", "return_against"],
 		order_by="docstatus desc, creation asc",
 	)
+	return first_repeat(bill_no, others, is_return, return_against, exclude, invoice_unknown)
+
+
+def fiscal_year_dates(company: str | None, date) -> list | None:
+	"""First and last day of the fiscal year `date` is in, None without one."""
+	year = date and get_fiscal_year(date, company=company, as_dict=True, raise_on_missing=False)
+	return [year.year_start_date, year.year_end_date] if year else None
+
+
+def first_repeat(
+	bill_no: str | None,
+	others: list,
+	is_return: int = 0,
+	return_against: str | None = None,
+	exclude: str | None = None,
+	invoice_unknown: bool = False,
+) -> str | None:
+	"""The first of `others` (name, bill_no, is_return, return_against) this number repeats.
+
+	The caller has narrowed them to the same issuer and dates. Also used for the bills
+	of closed letters (`inbox/documents.py`).
+	"""
+	number = normalize(bill_no)
 	for other in others:
 		if normalize(other.bill_no) != number:
 			continue

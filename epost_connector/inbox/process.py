@@ -26,7 +26,7 @@ from frappe.utils import cint, flt
 from epost_connector.bill_checks import find_same_number
 from epost_connector.booking.suggest import BookingContext, BookingSuggestion, VatGroup, route, suggest
 from epost_connector.extraction.pipeline import extract_letter
-from epost_connector.inbox import matching
+from epost_connector.inbox import documents, matching
 
 DOCTYPE = "ePost Letter"
 LOG_DOCTYPE = "ePost Extraction Log"
@@ -49,6 +49,7 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 
 	if letter.status in TERMINAL_STATUSES and not force:
 		return False
+	letter.refuse_if_closed()
 	letter.flags.in_processing = True
 	log = extract_letter(letter, force=force)
 	if not log:
@@ -99,6 +100,8 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 		model = settings.flow_model if settings.booking_use_llm else None
 		match = matching.find(letter, log, model=model)
 		if not match.supplier:
+			if twin := _closed_twin(letter, log, company):
+				return _stop(letter, "Duplicate", twin)
 			return _stop(letter, "Waiting for Supplier", _waiting_note(log, match))
 		supplier, source, detail = match.supplier, match.source, match.reason
 	if confirmed or source == "LLM":
@@ -126,6 +129,8 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 				"Already recorded as Purchase Invoice {0}. If the invoice number was misread, review the letter."
 			).format(existing),
 		)
+	if twin := _closed_twin(letter, log, company):
+		return _stop(letter, "Duplicate", twin)
 
 	if log.invoice_date and not in_fiscal_year(log.invoice_date, company):
 		return _stop(
@@ -143,6 +148,16 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 
 	create_draft(letter, supplier)
 	return True
+
+
+def _closed_twin(letter: Any, log: Any, company: str | None) -> str | None:
+	"""The note for a letter whose bill a person already closed with another letter."""
+	twin = None if cint(letter.not_duplicate) else documents.same_bill_closed(letter, log, company)
+	if not twin:
+		return None
+	return _("The same bill came with letter {0}, which is {1}{2}.").format(
+		twin.name, _(twin.status), f" ({twin.linked_document})" if twin.linked_document else ""
+	)
 
 
 def kind_doubt(letter: Any, log: Any) -> str | None:
@@ -203,6 +218,12 @@ def retry_waiting() -> dict:
 		if not log or letter.supplier:
 			continue
 		if matching.find(letter, log, model=None).supplier:
+			# Locked and read again: a person may have closed or reviewed it meanwhile.
+			letter = frappe.get_doc(DOCTYPE, name, for_update=True)
+			if letter.status != "Waiting for Supplier" or letter.supplier:
+				# Ends the lock before the next letter takes one.
+				frappe.db.commit()
+				continue
 			letter.flags.reprocess = True
 			letter.status = "Downloaded"
 			process_letter(letter)
@@ -240,6 +261,7 @@ def process(letter_name: str, force: int = 0) -> dict:
 	"""Desk button: run (or with `force`, re-run from extraction) the pipeline."""
 	letter = frappe.get_doc(DOCTYPE, letter_name)
 	letter.check_permission("write")
+	letter.refuse_if_closed()
 	if letter.status == "Drafted":
 		frappe.throw(_("This letter already has a draft: {0}").format(letter.purchase_invoice))
 	if cint(force) and letter.status not in ("New", "Downloaded"):
@@ -256,7 +278,7 @@ def review_hints(letter_name: str) -> dict:
 	letter.check_permission("read")
 	log = _log(letter)
 	names = [n for n in ((log and log.vendor_name), letter.sender_name) if n]
-	invoice = _linked_invoice(letter)
+	invoice = linked_invoice(letter)
 	return {
 		"vendor_name": log.vendor_name if log else None,
 		"vendor_tax_id": log.vendor_tax_id if log else None,
@@ -294,13 +316,14 @@ def review(
 	"""
 	letter = frappe.get_doc(DOCTYPE, letter_name)
 	letter.check_permission("write")
+	letter.refuse_if_closed()
 	log = _log(letter)
 	if not log:
 		frappe.throw(_("Nothing has been read off this letter yet. Process it first."))
 	if document_kind and document_kind not in _document_kinds():
 		frappe.throw(_("Unknown document type {0}").format(document_kind))
 
-	invoice = _linked_invoice(letter)
+	invoice = linked_invoice(letter)
 	if invoice and invoice.docstatus == 1:
 		frappe.throw(
 			_("Purchase Invoice {0} is submitted. Cancel it first, then review the letter.").format(
@@ -326,9 +349,7 @@ def review(
 		frappe.throw(_("Supplier {0} does not exist").format(supplier))
 
 	if invoice and invoice.docstatus == 0:
-		frappe.has_permission("Purchase Invoice", "delete", doc=invoice, throw=True)
-		letter.db_set("purchase_invoice", None, update_modified=False)
-		frappe.delete_doc("Purchase Invoice", invoice.name, ignore_permissions=True)
+		delete_draft(letter, invoice)
 	letter.purchase_invoice = None
 
 	if supplier and letter.supplier and supplier != letter.supplier:
@@ -357,13 +378,15 @@ def review(
 @frappe.whitelist()
 def mark_not_bookable(names: str | list) -> int:
 	"""A person confirms that letters are not booked: from the form or the list."""
+	from epost_connector.epost.sync import CLOSED_BY_PERSON
+
 	if isinstance(names, str):
 		names = json.loads(names) if names.startswith("[") else [names]
 	done = 0
-	for name in names:
-		letter = frappe.get_doc(DOCTYPE, name)
+	for name in sorted(names):
+		letter = frappe.get_doc(DOCTYPE, name, for_update=True)
 		letter.check_permission("write")
-		if letter.status in ("Drafted", "Ignored"):
+		if letter.status in {"Drafted", "Ignored"} | CLOSED_BY_PERSON:
 			continue
 		letter.status = "Not Bookable"
 		letter.processing_note = " ".join(
@@ -498,7 +521,23 @@ def _extras(log: Any) -> dict:
 	return value if isinstance(value, dict) else {}
 
 
-def _linked_invoice(letter: Any):
+def delete_draft(letter: Any, invoice: Any) -> None:
+	"""Delete the pipeline's own unsubmitted draft and take it off the letter."""
+	frappe.has_permission("Purchase Invoice", "delete", doc=invoice, throw=True)
+	# Locked and read again: `delete_doc` sees this transaction's snapshot, and would
+	# delete an invoice someone submitted since, leaving its ledger entries.
+	if frappe.db.get_value("Purchase Invoice", invoice.name, "docstatus", for_update=True) != 0:
+		frappe.throw(
+			_("Purchase Invoice {0} was submitted or deleted meanwhile. Reload the letter.").format(
+				invoice.name
+			)
+		)
+	# The letter's link would block the delete.
+	letter.db_set("purchase_invoice", None, update_modified=False)
+	frappe.delete_doc("Purchase Invoice", invoice.name, ignore_permissions=True)
+
+
+def linked_invoice(letter: Any):
 	if letter.purchase_invoice and frappe.db.exists("Purchase Invoice", letter.purchase_invoice):
 		return frappe.get_doc("Purchase Invoice", letter.purchase_invoice)
 	return None

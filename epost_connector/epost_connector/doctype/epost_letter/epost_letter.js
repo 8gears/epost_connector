@@ -1,9 +1,11 @@
 // Matches TERMINAL_STATUSES in epost/sync.py: the pipeline never leaves these.
-const TERMINAL_STATUSES = ["Drafted", "Not Bookable", "Duplicate", "Ignored"];
+const TERMINAL_STATUSES = ["Drafted", "Not Bookable", "Duplicate", "Ignored", "Linked", "Done"];
+// Matches CLOSED_BY_PERSON in epost/sync.py: only Undo takes a letter out of these.
+const CLOSED_BY_PERSON = ["Linked", "Done"];
 
 frappe.ui.form.on("ePost Letter", {
 	refresh(frm) {
-		// Every transition but "Ignored" is a server decision, and "Ignored" has
+		// Every transition but "Ignored" is made on the server, and "Ignored" has
 		// its own button, so the field itself is never edited by hand.
 		frm.set_df_property("status", "read_only", 1);
 		// Supplier and type change through the Review dialog, which also replaces
@@ -53,6 +55,18 @@ function set_headline(frm) {
 		return;
 	}
 
+	if (frm.doc.status === "Linked") {
+		frm.dashboard.set_headline(
+			__("Booked by {0} {1}.", [
+				__(frm.doc.linked_doctype),
+				frappe.utils.get_form_link(frm.doc.linked_doctype, frm.doc.linked_document, true),
+			]),
+			"green",
+			true
+		);
+		return;
+	}
+
 	if (frm.doc.processing_note) {
 		const color = ["Waiting for Supplier", "Needs Review"].includes(frm.doc.status) ? "orange" : "blue";
 		frm.dashboard.set_headline(esc(frm.doc.processing_note), color, true);
@@ -61,6 +75,11 @@ function set_headline(frm) {
 
 function add_actions(frm) {
 	if (frm.is_new()) {
+		return;
+	}
+
+	if (CLOSED_BY_PERSON.includes(frm.doc.status)) {
+		add_closed_actions(frm);
 		return;
 	}
 
@@ -74,7 +93,9 @@ function add_actions(frm) {
 	if (!terminal) {
 		frm.add_custom_button(__("Mark as Not Bookable"), () => not_bookable(frm), __("Actions"));
 		frm.add_custom_button(__("Mark as Ignored"), () => ignore(frm), __("Actions"));
+		frm.add_custom_button(__("Mark as Done"), () => mark_done(frm), __("Actions"));
 	}
+	frm.add_custom_button(__("Link to Existing Document"), () => link_document(frm), __("Actions"));
 
 	if (frm.doc.purchase_invoice) {
 		frm.add_custom_button(__("Open Purchase Invoice"), () =>
@@ -97,6 +118,16 @@ function add_actions(frm) {
 			button.addClass("btn-primary");
 		}
 	}
+}
+
+function add_closed_actions(frm) {
+	const linked = frm.doc.status === "Linked";
+	if (linked) {
+		frm.add_custom_button(__("Open {0}", [__(frm.doc.linked_doctype)]), () =>
+			frappe.set_route("Form", frm.doc.linked_doctype, frm.doc.linked_document)
+		).addClass("btn-primary");
+	}
+	frm.add_custom_button(linked ? __("Undo Link") : __("Undo Done"), () => undo_close(frm));
 }
 
 function render_preview(frm) {
@@ -201,6 +232,127 @@ function ignore(frm) {
 		// set_value resolves after the change handlers run, so save only then.
 		() => frm.set_value("status", "Ignored").then(() => frm.save())
 	);
+}
+
+function mark_done(frm) {
+	frappe.prompt(
+		{
+			fieldname: "note",
+			fieldtype: "Data",
+			label: __("Note"),
+			description: __("Optional: how the letter was dealt with."),
+		},
+		({ note }) =>
+			frappe
+				.xcall("epost_connector.inbox.closing.mark_done", { names: [frm.doc.name], note })
+				.then(() => frm.reload_doc()),
+		__("Mark as Done"),
+		__("Mark as Done")
+	);
+}
+
+function undo_close(frm) {
+	frappe
+		.xcall("epost_connector.inbox.closing.undo_close", { letter_name: frm.doc.name })
+		.then(() => frm.reload_doc());
+}
+
+// Matches LINKABLE in inbox/documents.py.
+const LINKABLE = ["Purchase Invoice", "Journal Entry", "Payment Entry"];
+const EVIDENCE = {
+	file: __("same PDF"),
+	number: __("same number"),
+	amount: __("same amount"),
+	date: __("close date"),
+	supplier: __("similar supplier"),
+};
+
+function link_document(frm) {
+	const invoice = frm.doc.purchase_invoice;
+	Promise.all([
+		frappe.xcall("epost_connector.inbox.closing.suggest_documents", { letter_name: frm.doc.name }),
+		invoice ? frappe.db.get_value("Purchase Invoice", invoice, "docstatus") : null,
+	]).then(([found, r]) => {
+		const has_draft = Boolean(r && r.message && r.message.docstatus === 0);
+		// Declared first: setting the default type can fire onchange before `new` returns.
+		let dialog = null;
+		dialog = new frappe.ui.Dialog({
+			title: __("Link to Existing Document"),
+			size: "large",
+			fields: [
+				{ fieldname: "suggestions", fieldtype: "HTML", options: suggestions_html(found) },
+				{
+					fieldname: "document_type",
+					fieldtype: "Select",
+					label: __("Document Type"),
+					options: LINKABLE,
+					default: LINKABLE[0],
+					reqd: 1,
+					onchange: () => dialog && dialog.set_value("document_name", null),
+				},
+				{
+					fieldname: "document_name",
+					fieldtype: "Dynamic Link",
+					label: __("Document"),
+					options: "document_type",
+					reqd: 1,
+					get_query: () => ({ filters: { docstatus: 1 } }),
+					description: has_draft
+						? __("The draft {0} made from this letter will be deleted.", [
+								frappe.utils.escape_html(invoice),
+						  ])
+						: __("Only submitted documents. The document itself is not changed."),
+				},
+			],
+			primary_action_label: has_draft ? __("Delete Draft and Link") : __("Link"),
+			primary_action: ({ document_type, document_name }) =>
+				frappe
+					.xcall("epost_connector.inbox.closing.link_document", {
+						letter_name: frm.doc.name,
+						document_type,
+						document_name,
+						replace_draft: has_draft ? 1 : 0,
+					})
+					.then(() => {
+						dialog.hide();
+						frm.reload_doc();
+					}),
+		});
+		dialog.$wrapper.on("click", "[data-suggestion]", (event) => {
+			event.preventDefault();
+			const row = found[event.currentTarget.dataset.suggestion];
+			// In this order: changing the type clears the document.
+			dialog
+				.set_value("document_type", row.doctype)
+				.then(() => dialog.set_value("document_name", row.name));
+		});
+		dialog.show();
+	});
+}
+
+function suggestions_html(found) {
+	if (!found.length) {
+		return `<p class="text-muted">${__("No submitted document has this letter's PDF, number or amount. Choose one below.")}</p>`;
+	}
+	const esc = (value) => frappe.utils.escape_html(String(value ?? ""));
+	const rows = found
+		.map((row, index) => {
+			const why = row.evidence.map((e) => EVIDENCE[e]).join(", ");
+			const shared = row.letters
+				? `<br><span class="text-muted">${__("already linked to {0} letters", [row.letters])}</span>`
+				: "";
+			return `<tr>
+				<td><a href="#" data-suggestion="${index}">${esc(row.name)}</a><br>
+					<span class="text-muted">${__(row.doctype)}</span></td>
+				<td>${esc(row.party)}<br><span class="text-muted">${esc(row.number)}</span></td>
+				<td>${row.date ? frappe.datetime.str_to_user(row.date) : ""}</td>
+				<td class="text-right">${esc(row.currency)} ${format_number(row.amount, null, 2)}</td>
+				<td>${why}${shared}</td>
+			</tr>`;
+		})
+		.join("");
+	return `<p class="text-muted small">${__("Click a match to choose it, then check it before linking.")}</p>
+		<table class="table table-sm small"><tbody>${rows}</tbody></table>`;
 }
 
 function issuer_html(hints) {

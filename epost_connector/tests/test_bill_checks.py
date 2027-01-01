@@ -344,10 +344,29 @@ class TestBillChecks(ImportTestCase):
 		)
 		self.assertIsNone(find_duplicate(letter, log("R-1", "2025-09-01"), self.company, self.supplier))
 		self.assertIsNone(find_duplicate(letter, log("R-1", "2024-09-01"), "Other Company", self.supplier))
+
+	def test_a_credit_note_letter_with_its_invoices_number_is_drafted_and_a_second_one_is_not(self):
+		invoice = self.bill()
+		invoice.submit()
 		note = frappe._dict(document_kind="Credit Note")
-		self.assertEqual(
-			find_duplicate(note, log("R-1", "2024-09-01"), self.company, self.supplier), first.name
-		)
+		log = frappe._dict(invoice_number="R-1", invoice_date="2024-09-01", document_kind="Credit Note")
+		self.assertIsNone(find_duplicate(note, log, self.company, self.supplier))
+		first_note = self.bill(is_return=1, return_against=invoice.name)
+		first_note.submit()
+		self.assertEqual(find_duplicate(note, log, self.company, self.supplier), first_note.name)
+
+	def test_a_letter_without_a_date_is_compared_across_every_year(self):
+		first = self.bill()
+		first.submit()
+		letter = frappe._dict(document_kind="Invoice")
+		log = frappe._dict(invoice_number="R-1", invoice_date=None, document_kind="Invoice")
+		self.assertEqual(find_duplicate(letter, log, self.company, self.supplier), first.name)
+
+	def test_a_posting_date_in_no_fiscal_year_compares_across_every_year(self):
+		first = self.bill()
+		first.submit()
+		found = bill_checks.find_same_number(self.company, self.supplier, "R-1", posting_date="2031-01-01")
+		self.assertEqual(found, first.name)
 
 	def test_a_letter_without_a_number_still_becomes_a_draft(self):
 		letter = self.letter_with(supplier=self.supplier, invoice_date="2024-05-02", amount=100)

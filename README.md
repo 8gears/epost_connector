@@ -341,7 +341,10 @@ invisible format characters (zero-width space, BOM, soft hyphen), trimmed and ca
 a checked bill stores its number trimmed. A credit note may repeat the number of the invoice it returns
 (`Return Against`), and credit notes against the same invoice may share it. Any other repeat is
 refused, whether invoice or credit note. The letter pipeline marks a letter Duplicate by the
-same rule.
+same rule, with two differences: a credit-note letter is drafted without a Return Against, so
+it is not a Duplicate of an invoice with its number (the reviewer sets Return Against before
+submitting), only of another credit note; and a letter without a date is compared across every
+year. Where a bill has neither a posting date in a fiscal year nor a bill date, every year counts.
 
 Drafts are not checked when saved, but their numbers count against a later submit. Some bills are submitted without a person to fill them in:
 

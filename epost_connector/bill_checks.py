@@ -126,12 +126,18 @@ def find_same_number(
 	is_return: int = 0,
 	return_against: str | None = None,
 	exclude: str | None = None,
+	invoice_unknown: bool = False,
 ) -> str | None:
 	"""Another invoice or credit note of the supplier with this number, in the fiscal year or of the same bill date.
 
 	The bill date counts too, because a December bill entered again in January is
 	posted in the next fiscal year. A credit note may repeat the number of the invoice
-	it returns, and credit notes against one invoice may share it.
+	it returns, and credit notes against one invoice may share it. With `invoice_unknown`
+	(a credit note whose invoice is not chosen yet, as the inbox drafts it) any invoice
+	may be the one it returns; another credit note with the number still counts.
+
+	Without a posting date in a fiscal year and without a bill date there is no window,
+	and every date counts: a number is then never passed for want of a date.
 
 	The numbers are compared in Python after `normalize`, because the database cannot
 	apply NFKC; the query narrows by supplier and dates only.
@@ -148,8 +154,6 @@ def find_same_number(
 		dates["posting_date"] = ("between", [year.year_start_date, year.year_end_date])
 	if bill_date:
 		dates["bill_date"] = getdate(bill_date)
-	if not dates:
-		return None
 
 	filters = {"supplier": supplier, "docstatus": ("<", 2), "bill_no": ("is", "set")}
 	if company:
@@ -159,12 +163,16 @@ def find_same_number(
 	others = frappe.get_all(
 		"Purchase Invoice",
 		filters=filters,
-		or_filters=dates,
+		or_filters=dates or None,
 		fields=["name", "bill_no", "is_return", "return_against"],
 		order_by="docstatus desc, creation asc",
 	)
 	for other in others:
-		if normalize(other.bill_no) == number and not _may_share(is_return, return_against, exclude, other):
+		if normalize(other.bill_no) != number:
+			continue
+		if invoice_unknown and cint(is_return) and not cint(other.is_return):
+			continue
+		if not _may_share(is_return, return_against, exclude, other):
 			return other.name
 	return None
 

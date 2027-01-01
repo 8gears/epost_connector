@@ -21,7 +21,7 @@ from typing import Any
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, today
+from frappe.utils import cint, flt
 
 from epost_connector.bill_checks import find_same_number
 from epost_connector.booking.suggest import BookingContext, BookingSuggestion, VatGroup, route, suggest
@@ -446,10 +446,12 @@ def find_duplicate(letter: Any, log: Any, company: str | None, supplier: str) ->
 		company,
 		supplier,
 		log.invoice_number,
-		# The dates the draft would get (`import_invoice._build_invoice`).
-		posting_date=log.invoice_date or today(),
+		# Not today's date for a letter without one: that would hide a number from an earlier year.
+		posting_date=log.invoice_date,
 		bill_date=log.invoice_date,
 		is_return=int((letter.document_kind or log.document_kind) == "Credit Note"),
+		# The draft gets no Return Against (`import_invoice._build_invoice`); the reviewer sets it.
+		invoice_unknown=True,
 	)
 
 

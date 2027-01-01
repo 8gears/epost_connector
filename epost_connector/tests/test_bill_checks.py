@@ -268,7 +268,15 @@ class TestBillChecks(ImportTestCase):
 		first.submit()
 		copy = self.bill(attach=False, bill_date=None)
 		copy.auto_repeat = "AUT-AR-TEST"
+		# As `AutoRepeat.make_new_document` marks the copy it inserts and submits.
+		copy.flags.updater_reference = {"doctype": "Auto Repeat", "docname": "AUT-AR-TEST"}
 		bill_checks.before_submit(copy)
+
+	def test_a_bill_that_only_links_an_auto_repeat_is_checked(self):
+		doc = self.bill(attach=False)
+		doc.auto_repeat = "AUT-AR-TEST"
+		with self.assertRaisesRegex(frappe.MandatoryError, "attachment"):
+			bill_checks.before_submit(doc)
 
 	def test_the_template_of_an_auto_repeat_is_checked(self):
 		first = self.bill()

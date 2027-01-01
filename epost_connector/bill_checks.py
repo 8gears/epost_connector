@@ -78,10 +78,17 @@ def _migrated_insert(doc) -> bool:
 
 
 def _auto_repeat_copy(doc) -> bool:
-	"""A repetition, which copies its template's Supplier Invoice No. The template links the Auto Repeat too."""
-	if not doc.get("auto_repeat"):
-		return False
-	return frappe.db.get_value("Auto Repeat", doc.auto_repeat, "reference_document") != doc.name
+	"""A repetition Auto Repeat is submitting, which copies its template's Supplier Invoice No.
+
+	Proven by the in-memory flag `AutoRepeat.make_new_document` sets, not by the `auto_repeat`
+	link: the template carries that link too, and an API caller can set it.
+	"""
+	source = doc.flags.updater_reference or {}
+	return (
+		bool(doc.get("auto_repeat"))
+		and source.get("doctype") == "Auto Repeat"
+		and source.get("docname") == doc.auto_repeat
+	)
 
 
 def _made_by_erpnext(doc) -> bool:

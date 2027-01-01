@@ -52,7 +52,7 @@ def purge() -> None:
 	if names:
 		# Other modules assert that no ledger rows are left.
 		for ledger in ("GL Entry", "Payment Ledger Entry"):
-			frappe.db.delete(ledger, {"voucher_no": ("in", names)})
+			frappe.db.delete(ledger, {"voucher_type": "Purchase Invoice", "voucher_no": ("in", names)})
 	for name in names:
 		frappe.delete_doc("Purchase Invoice", name, force=True, ignore_permissions=True)
 

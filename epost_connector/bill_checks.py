@@ -31,8 +31,7 @@ def validate(doc, method=None) -> None:
 
 
 def before_submit(doc, method=None) -> None:
-	if not _checked(doc) or doc.get("auto_repeat"):
-		# Auto Repeat copies the template's Supplier Invoice No, so every repetition would repeat it.
+	if not _checked(doc) or _auto_repeat_copy(doc):
 		return
 
 	missing = [] if _made_by_erpnext(doc) else _missing(doc)
@@ -76,6 +75,13 @@ def _checked(doc) -> bool:
 def _migrated_insert(doc) -> bool:
 	"""The Bexio loader inserting a copy. A copied draft a person submits later is checked."""
 	return bool(doc.flags.in_insert and doc.meta.has_field(MIGRATED_FIELD) and doc.get(MIGRATED_FIELD))
+
+
+def _auto_repeat_copy(doc) -> bool:
+	"""A repetition, which copies its template's Supplier Invoice No. The template links the Auto Repeat too."""
+	if not doc.get("auto_repeat"):
+		return False
+	return frappe.db.get_value("Auto Repeat", doc.auto_repeat, "reference_document") != doc.name
 
 
 def _made_by_erpnext(doc) -> bool:

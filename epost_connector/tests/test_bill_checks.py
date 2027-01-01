@@ -270,6 +270,26 @@ class TestBillChecks(ImportTestCase):
 		copy.auto_repeat = "AUT-AR-TEST"
 		bill_checks.before_submit(copy)
 
+	def test_the_template_of_an_auto_repeat_is_checked(self):
+		first = self.bill()
+		first.submit()
+		template = self.bill(attach=False)
+		# Written directly: Auto Repeat validates a submitted reference, and the template is a draft here.
+		frappe.get_doc(
+			{
+				"doctype": "Auto Repeat",
+				"name": "AUT-AR-TEST-TEMPLATE",
+				"reference_doctype": "Purchase Invoice",
+				"reference_document": template.name,
+				"frequency": "Monthly",
+				"start_date": "2024-05-02",
+			}
+		).db_insert()
+		self.addCleanup(frappe.db.delete, "Auto Repeat", {"name": "AUT-AR-TEST-TEMPLATE"})
+		template.auto_repeat = "AUT-AR-TEST-TEMPLATE"
+		with self.assertRaisesRegex(frappe.MandatoryError, "attachment"):
+			bill_checks.before_submit(template)
+
 	def test_a_site_not_yet_migrated_reads_the_setting_as_off(self):
 		frappe.db.delete("Singles", {"doctype": "ePost Settings", "field": "check_bills"})
 		frappe.clear_document_cache("ePost Settings", "ePost Settings")

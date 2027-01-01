@@ -18,6 +18,12 @@ doc_events = {
 	}
 	for doctype in ("Purchase Invoice", "Journal Entry", "Payment Entry")
 }
+doc_events["Purchase Invoice"].update(
+	{
+		"validate": "epost_connector.bill_checks.validate",
+		"before_submit": "epost_connector.bill_checks.before_submit",
+	}
+)
 
 after_install = "epost_connector.inbox.custom_fields.install"
 after_migrate = "epost_connector.inbox.custom_fields.install"

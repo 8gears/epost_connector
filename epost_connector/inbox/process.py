@@ -23,6 +23,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
+from epost_connector.bill_checks import find_same_number
 from epost_connector.booking.suggest import BookingContext, BookingSuggestion, VatGroup, route, suggest
 from epost_connector.extraction.pipeline import extract_letter
 from epost_connector.inbox import documents, matching
@@ -119,7 +120,7 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 	letter.supplier_match = _supplier_note(source, detail, log)
 	letter.flags.supplier_found = letter.supplier_match
 
-	existing = None if cint(letter.not_duplicate) else find_duplicate(supplier, log.invoice_number)
+	existing = None if cint(letter.not_duplicate) else find_duplicate(letter, log, company, supplier)
 	if existing:
 		return _stop(
 			letter,
@@ -460,11 +461,18 @@ def in_fiscal_year(date, company: str) -> bool:
 	return bool(get_fiscal_year(date, company=company, boolean=True))
 
 
-def find_duplicate(supplier: str, bill_no: str | None) -> str | None:
-	if not bill_no:
-		return None
-	return frappe.db.get_value(
-		"Purchase Invoice", {"supplier": supplier, "bill_no": bill_no, "docstatus": ("<", 2)}, "name"
+def find_duplicate(letter: Any, log: Any, company: str | None, supplier: str) -> str | None:
+	"""The invoice the draft would repeat, by the rule the submit check applies (`bill_checks`)."""
+	return find_same_number(
+		company,
+		supplier,
+		log.invoice_number,
+		# Not today's date for a letter without one: that would hide a number from an earlier year.
+		posting_date=log.invoice_date,
+		bill_date=log.invoice_date,
+		is_return=int((letter.document_kind or log.document_kind) == "Credit Note"),
+		# The draft gets no Return Against (`import_invoice._build_invoice`); the reviewer sets it.
+		invoice_unknown=True,
 	)
 
 

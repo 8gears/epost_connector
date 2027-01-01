@@ -8,6 +8,8 @@ instead: it runs on drafts and on every invoice, passes over a blank number, and
 refuses the invoices a migration copies with the numbers the old system holds.
 """
 
+import unicodedata
+
 import frappe
 from erpnext.accounts.utils import get_fiscal_year
 from frappe import _
@@ -18,12 +20,22 @@ from frappe.utils import cint, get_link_to_form, getdate
 MIGRATED_FIELD = "bexio_id"
 
 
+class DuplicateBillNoError(frappe.ValidationError):
+	"""The supplier's invoice number is already on another of its Purchase Invoices."""
+
+
+def validate(doc, method=None) -> None:
+	# In validate, not before_submit: the controller's before_submit writes the number into the remarks.
+	if doc.bill_no and _checked(doc):
+		doc.bill_no = doc.bill_no.strip()
+
+
 def before_submit(doc, method=None) -> None:
-	if doc.get(MIGRATED_FIELD) or not cint(frappe.db.get_single_value("ePost Settings", "check_bills")):
+	if not _checked(doc) or doc.get("auto_repeat"):
+		# Auto Repeat copies the template's Supplier Invoice No, so every repetition would repeat it.
 		return
 
-	doc.bill_no = (doc.bill_no or "").strip()
-	missing = _missing(doc)
+	missing = [] if _made_by_erpnext(doc) else _missing(doc)
 	if missing:
 		frappe.throw(
 			_("Before you submit this Purchase Invoice, add: {0}.").format(", ".join(missing)),
@@ -31,54 +43,120 @@ def before_submit(doc, method=None) -> None:
 			title=_("Supplier Invoice Incomplete"),
 		)
 
-	existing = find_same_number(doc)
+	existing = find_same_number(
+		doc.company,
+		doc.supplier,
+		doc.bill_no,
+		posting_date=doc.posting_date,
+		bill_date=doc.bill_date,
+		is_return=cint(doc.is_return),
+		return_against=doc.return_against,
+		exclude=doc.name,
+	)
 	if existing:
 		frappe.throw(
 			_("Supplier Invoice No {0} is already on Purchase Invoice {1}.").format(
 				frappe.bold(frappe.utils.escape_html(doc.bill_no)),
 				get_link_to_form("Purchase Invoice", existing),
 			),
-			frappe.DuplicateEntryError,
+			DuplicateBillNoError,
 			title=_("Supplier Invoice Entered Twice"),
 		)
 
 
+def enabled() -> bool:
+	# The cached doc, not get_single_value: that throws for a field migrate has not added yet.
+	return bool(cint(frappe.get_cached_doc("ePost Settings").get("check_bills")))
+
+
+def _checked(doc) -> bool:
+	return enabled() and not _migrated_insert(doc)
+
+
+def _migrated_insert(doc) -> bool:
+	"""The Bexio loader inserting a copy. A copied draft a person submits later is checked."""
+	return bool(doc.flags.in_insert and doc.meta.has_field(MIGRATED_FIELD) and doc.get(MIGRATED_FIELD))
+
+
+def _made_by_erpnext(doc) -> bool:
+	"""Created and submitted by a tool, with no person to fill in the number, the date or the file."""
+	return bool(frappe.flags.in_import or doc.get("is_opening") == "Yes" or doc.get("subscription"))
+
+
 def _missing(doc) -> list[str]:
 	missing = []
-	if not doc.bill_no:
+	if not normalize(doc.bill_no):
 		missing.append(_("Supplier Invoice No"))
 	if not doc.bill_date:
 		missing.append(_("Supplier Invoice Date"))
-	if not frappe.db.exists("File", {"attached_to_doctype": doc.doctype, "attached_to_name": doc.name}):
+	# Inserted already submitted, the bill has no name a file could have been attached to.
+	if not doc.flags.in_insert and not frappe.db.exists(
+		"File", {"attached_to_doctype": doc.doctype, "attached_to_name": doc.name}
+	):
 		missing.append(_("the supplier's document as an attachment"))
 	return missing
 
 
-def find_same_number(doc) -> str | None:
-	"""Another invoice with this supplier's number, in the fiscal year or of the same bill date.
+def normalize(bill_no: str | None) -> str:
+	"""A supplier's number as compared: NFKC, no invisible format characters, trimmed, case folded."""
+	text = unicodedata.normalize("NFKC", bill_no or "")
+	return "".join(c for c in text if unicodedata.category(c) != "Cf").strip().casefold()
+
+
+def find_same_number(
+	company: str | None,
+	supplier: str | None,
+	bill_no: str | None,
+	posting_date=None,
+	bill_date=None,
+	is_return: int = 0,
+	return_against: str | None = None,
+	exclude: str | None = None,
+) -> str | None:
+	"""Another invoice or credit note of the supplier with this number, in the fiscal year or of the same bill date.
 
 	The bill date counts too, because a December bill entered again in January is
-	posted in the next fiscal year. A credit note may repeat the number of its invoice.
+	posted in the next fiscal year. A credit note may repeat the number of the invoice
+	it returns, and credit notes against one invoice may share it.
+
+	The numbers are compared in Python after `normalize`, because the database cannot
+	apply NFKC; the query narrows by supplier and dates only.
 	"""
-	year = get_fiscal_year(doc.posting_date, company=doc.company, as_dict=True)
+	number = normalize(bill_no)
+	if not (number and supplier):
+		return None
+
+	dates = {}
+	year = posting_date and get_fiscal_year(
+		posting_date, company=company, as_dict=True, raise_on_missing=False
+	)
+	if year:
+		dates["posting_date"] = ("between", [year.year_start_date, year.year_end_date])
+	if bill_date:
+		dates["bill_date"] = getdate(bill_date)
+	if not dates:
+		return None
+
+	filters = {"supplier": supplier, "docstatus": ("<", 2), "bill_no": ("is", "set")}
+	if company:
+		filters["company"] = company
+	if exclude:
+		filters["name"] = ("!=", exclude)
 	others = frappe.get_all(
 		"Purchase Invoice",
-		filters={
-			"company": doc.company,
-			"supplier": doc.supplier,
-			# `like`, so that a number stored with spaces around it is found; compared below.
-			"bill_no": ("like", f"%{doc.bill_no}%"),
-			"is_return": cint(doc.is_return),
-			"name": ("!=", doc.name),
-			"docstatus": ("<", 2),
-		},
-		fields=["name", "bill_no", "posting_date", "bill_date"],
+		filters=filters,
+		or_filters=dates,
+		fields=["name", "bill_no", "is_return", "return_against"],
 		order_by="docstatus desc, creation asc",
 	)
 	for other in others:
-		if other.bill_no.strip().casefold() != doc.bill_no.casefold():
-			continue
-		same_year = year.year_start_date <= getdate(other.posting_date) <= year.year_end_date
-		if same_year or other.bill_date == getdate(doc.bill_date):
+		if normalize(other.bill_no) == number and not _may_share(is_return, return_against, exclude, other):
 			return other.name
 	return None
+
+
+def _may_share(is_return, return_against, name, other) -> bool:
+	if cint(is_return) and return_against:
+		if other.name == return_against or (cint(other.is_return) and other.return_against == return_against):
+			return True
+	return bool(name and cint(other.is_return) and other.return_against == name)

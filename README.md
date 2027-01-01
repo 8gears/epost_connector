@@ -334,12 +334,30 @@ naming series.
 
 With **Check Purchase Invoices on Submit** set in ePost Settings (off by default), a Purchase
 Invoice is submitted only if it has a Supplier Invoice No, a Supplier Invoice Date and an
-attachment, and if the supplier has no other invoice with that number in the fiscal year or of
-the same date (`bill_checks.py`). This holds for every Purchase Invoice, not only those from a
-letter. A credit note may repeat the number of its invoice, but not that of another credit note.
-Drafts are never checked, and neither is an invoice that carries a `bexio_id`, though its
-number counts. Leave ERPNext's own *Check Supplier Invoice Number Uniqueness* off if you also load
-invoices from an old system: it refuses those too.
+attachment, and if the supplier has no other invoice or credit note with that number in the
+fiscal year or of the same date (`bill_checks.py`). This holds for every Purchase Invoice, not
+only those from a letter. Numbers are compared after Unicode NFKC normalisation, without
+invisible format characters (zero-width space, BOM, soft hyphen), trimmed and case-insensitive;
+the number is stored trimmed. A credit note may repeat the number of the invoice it returns
+(`Return Against`), and credit notes against the same invoice may share it. Any other repeat is
+refused, whether invoice or credit note. The letter pipeline marks a letter Duplicate by the
+same rule.
+
+Drafts are never checked. Some bills are submitted without a person to fill them in:
+
+- inserted already submitted (through the API, or an amendment): no attachment is required,
+  since the file can only be attached once the bill exists; the number, the date and the
+  duplicate check apply;
+- made by the Opening Invoice Creation Tool (`Is Opening` = Yes), a Subscription, or a Data
+  Import with submit after import: only the duplicate check applies, and only when a number is
+  set;
+- made by Auto Repeat: not checked, because it copies the template's Supplier Invoice No;
+- inserted submitted by the Bexio migration (a `bexio_id` custom field is set): not checked,
+  though its number counts against others. A migrated draft that a person submits later is
+  checked like any other.
+
+Leave ERPNext's own *Check Supplier Invoice Number Uniqueness* off if you also load invoices from
+an old system: it refuses those too.
 
 ## Extraction
 

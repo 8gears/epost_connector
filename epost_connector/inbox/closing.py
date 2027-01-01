@@ -89,6 +89,8 @@ def release_letters(doc: Any, method: str | None = None) -> None:
 	On delete this runs before Frappe looks for links to the document, so a letter
 	never stands in the way of the delete.
 	"""
+	if not documents.closing_installed():
+		return
 	# A locking read: a plain one sees the state from when the cancel began, and would
 	# miss a letter linked since then.
 	names = frappe.db.get_values(
@@ -144,7 +146,9 @@ def _give_up_draft(letter: Any, confirmed: int) -> None:
 	if not confirmed:
 		frappe.throw(_("This letter has the draft {0}, which must be deleted first.").format(invoice.name))
 	delete_draft(letter, invoice)
-	if letter.status == "Drafted":
+	if letter.status == "Drafted" or (
+		letter.status == "Duplicate" and invoice.name in (letter.processing_note or "")
+	):
 		# The draft cannot be brought back, so an undo leads to a review.
 		letter.status = "Needs Review"
 	deleted = _("Draft {0} was deleted when the letter was linked.").format(invoice.name)

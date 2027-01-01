@@ -100,7 +100,7 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 		model = settings.flow_model if settings.booking_use_llm else None
 		match = matching.find(letter, log, model=model)
 		if not match.supplier:
-			if twin := _closed_twin(letter, log):
+			if twin := _closed_twin(letter, log, company):
 				return _stop(letter, "Duplicate", twin)
 			return _stop(letter, "Waiting for Supplier", _waiting_note(log, match))
 		supplier, source, detail = match.supplier, match.source, match.reason
@@ -129,7 +129,7 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 				"Already recorded as Purchase Invoice {0}. If the invoice number was misread, review the letter."
 			).format(existing),
 		)
-	if twin := _closed_twin(letter, log):
+	if twin := _closed_twin(letter, log, company):
 		return _stop(letter, "Duplicate", twin)
 
 	if log.invoice_date and not in_fiscal_year(log.invoice_date, company):
@@ -150,9 +150,9 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 	return True
 
 
-def _closed_twin(letter: Any, log: Any) -> str | None:
+def _closed_twin(letter: Any, log: Any, company: str | None) -> str | None:
 	"""The note for a letter whose bill a person already closed with another letter."""
-	twin = None if cint(letter.not_duplicate) else documents.same_bill_closed(letter, log)
+	twin = None if cint(letter.not_duplicate) else documents.same_bill_closed(letter, log, company)
 	if not twin:
 		return None
 	return _("The same bill came with letter {0}, which is {1}{2}.").format(
@@ -220,7 +220,9 @@ def retry_waiting() -> dict:
 		if matching.find(letter, log, model=None).supplier:
 			# Locked and read again: a person may have closed or reviewed it meanwhile.
 			letter = frappe.get_doc(DOCTYPE, name, for_update=True)
-			if letter.status != "Waiting for Supplier":
+			if letter.status != "Waiting for Supplier" or letter.supplier:
+				# Ends the lock before the next letter takes one.
+				frappe.db.commit()
 				continue
 			letter.flags.reprocess = True
 			letter.status = "Downloaded"
@@ -522,6 +524,14 @@ def _extras(log: Any) -> dict:
 def delete_draft(letter: Any, invoice: Any) -> None:
 	"""Delete the pipeline's own unsubmitted draft and take it off the letter."""
 	frappe.has_permission("Purchase Invoice", "delete", doc=invoice, throw=True)
+	# Locked and read again: `delete_doc` sees this transaction's snapshot, and would
+	# delete an invoice someone submitted since, leaving its ledger entries.
+	if frappe.db.get_value("Purchase Invoice", invoice.name, "docstatus", for_update=True) != 0:
+		frappe.throw(
+			_("Purchase Invoice {0} was submitted or deleted meanwhile. Reload the letter.").format(
+				invoice.name
+			)
+		)
 	# The letter's link would block the delete.
 	letter.db_set("purchase_invoice", None, update_modified=False)
 	frappe.delete_doc("Purchase Invoice", invoice.name, ignore_permissions=True)

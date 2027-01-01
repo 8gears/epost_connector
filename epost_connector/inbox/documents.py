@@ -11,28 +11,33 @@ from typing import Any
 import frappe
 from frappe.utils import date_diff, flt, getdate
 
+from epost_connector.bill_checks import first_repeat, fiscal_year_dates, normalize
 from epost_connector.inbox import matching
 
 LETTER = "ePost Letter"
 LOG = "ePost Extraction Log"
 
-#: Per doctype: where a bill number, an amount, a date and the party are kept.
+#: Per doctype: where a bill number, an amount, a date and the party are kept. Each
+#: amount names the field with its currency, None for the company's.
 LINKABLE = {
 	"Purchase Invoice": {
 		"numbers": ("bill_no",),
-		"amounts": ("grand_total", "base_grand_total"),
+		"amounts": {"grand_total": "currency", "base_grand_total": None},
 		"dates": ("bill_date", "posting_date"),
 		"party": "supplier_name",
 	},
 	"Journal Entry": {
 		"numbers": ("bill_no", "cheque_no"),
-		"amounts": ("total_debit",),
+		"amounts": {"total_debit": None},
 		"dates": ("bill_date", "posting_date"),
 		"party": "title",
 	},
 	"Payment Entry": {
 		"numbers": ("reference_no",),
-		"amounts": ("paid_amount", "received_amount"),
+		"amounts": {
+			"paid_amount": "paid_from_account_currency",
+			"received_amount": "paid_to_account_currency",
+		},
 		"dates": ("posting_date",),
 		"party": "party_name",
 	},
@@ -64,16 +69,20 @@ def suggest(letter: Any, limit: int = 8) -> list[dict]:
 	return found
 
 
-def same_bill_closed(letter: Any, log: Any) -> Any:
+def closing_installed() -> bool:
+	"""False between a deploy and its `bench migrate`, when the new columns are missing."""
+	return frappe.db.has_column(LETTER, "linked_document")
+
+
+def same_bill_closed(letter: Any, log: Any, company: str | None) -> Any:
 	"""A letter a person closed that carries the same bill as this one, or None.
 
-	Its booking may be a Journal Entry or have no number, where the duplicate
-	check on Purchase Invoices finds nothing. The amount has to agree because a
-	tax office sends every instalment under one number. A credit note may repeat
-	the number and amount of its invoice, so the two are told apart by type.
+	Its booking may be a Journal Entry or have no number, where the duplicate check
+	on Purchase Invoices finds nothing. The rule is that check's (`bill_checks`), and
+	the amount has to agree too, because a tax office sends every instalment under
+	one number.
 	"""
-	number = matching.compact(log.invoice_number)
-	if not number or not flt(log.gross_amount):
+	if not (normalize(log.invoice_number) and flt(log.gross_amount) and closing_installed()):
 		return None
 	closed = {
 		row.extraction_log: row
@@ -84,29 +93,41 @@ def same_bill_closed(letter: Any, log: Any) -> Any:
 				"name": ("!=", letter.name),
 				"extraction_log": ("is", "set"),
 			},
-			fields=["name", "status", "linked_document", "extraction_log", "document_kind"],
+			fields=["name", "status", "linked_document", "extraction_log", "document_kind", "supplier"],
 		)
 	}
 	if not closed:
 		return None
-	twins = frappe.get_all(
-		LOG,
-		filters={"name": ("in", list(closed)), "invoice_number": ("like", _number_pattern(number))},
-		fields=["name", "invoice_number", "vendor_name", "vendor_tax_id", "gross_amount", "currency"],
-	)
+	year = fiscal_year_dates(company, log.invoice_date)
 	is_credit = letter.document_kind == "Credit Note"
-	for twin in twins:
-		if matching.compact(twin.invoice_number) != number:
-			continue
-		if (closed[twin.name].document_kind == "Credit Note") != is_credit:
-			continue
-		amounts = flt(twin.gross_amount, 2), flt(log.gross_amount, 2)
-		# A credit note's total may be printed with or without the minus sign.
-		same_amount = amounts[0] == amounts[1] or (is_credit and amounts[0] == -amounts[1])
-		same_currency = not (twin.currency and log.currency) or twin.currency == log.currency
-		if same_amount and same_currency and _same_issuer(twin, log):
-			return closed[twin.name]
-	return None
+	others = {}
+	for twin in frappe.get_all(
+		LOG,
+		filters={"name": ("in", list(closed))},
+		fields=[
+			"name",
+			"invoice_number",
+			"invoice_date",
+			"vendor_name",
+			"vendor_tax_id",
+			"gross_amount",
+			"currency",
+		],
+	):
+		other = closed[twin.name]
+		if (
+			_same_total(twin, log, is_credit)
+			and _same_period(twin.invoice_date, log.invoice_date, year)
+			and _same_supplier(other, twin, letter, log)
+		):
+			others[other.name] = frappe._dict(
+				other, bill_no=twin.invoice_number, is_return=int(other.document_kind == "Credit Note")
+			)
+	# As for a draft: what a credit note returns is not known yet.
+	found = first_repeat(
+		log.invoice_number, list(others.values()), is_return=int(is_credit), invoice_unknown=True
+	)
+	return others.get(found)
 
 
 def _search(doctype: str, letter: Any, log: Any, files: set[str]) -> list[dict]:
@@ -123,7 +144,15 @@ def _search(doctype: str, letter: Any, log: Any, files: set[str]) -> list[dict]:
 		doctype,
 		filters=filters,
 		or_filters=conditions,
-		fields=["name", *spec["numbers"], *spec["amounts"], *spec["dates"], spec["party"]],
+		fields=[
+			"name",
+			"company",
+			*spec["numbers"],
+			*spec["amounts"],
+			*filter(None, spec["amounts"].values()),
+			*spec["dates"],
+			spec["party"],
+		],
 		limit_page_length=0,
 	)
 	return [hit for row in rows if (hit := _judge(doctype, row, letter, log, files))]
@@ -135,7 +164,8 @@ def _conditions(spec: dict, log: Any, files: set[str]) -> list[list]:
 		conditions.append(["name", "in", sorted(files)])
 	number = matching.compact(log.invoice_number)
 	if len(number) >= MIN_NUMBER_LENGTH:
-		pattern = _number_pattern(number)
+		# Finds the number however it is spaced or dashed; `_judge` compares it exactly.
+		pattern = f"%{'%'.join(number)}%"
 		conditions += [[field, "like", pattern] for field in spec["numbers"]]
 	amount = abs(flt(log.gross_amount))
 	if amount:
@@ -145,17 +175,18 @@ def _conditions(spec: dict, log: Any, files: set[str]) -> list[list]:
 	return conditions
 
 
-def _number_pattern(number: str) -> str:
-	"""Finds a compact number however it is spaced or dashed; the caller compares it exactly."""
-	return f"%{'%'.join(number)}%"
-
-
 def _judge(doctype: str, row: Any, letter: Any, log: Any, files: set[str]) -> dict | None:
 	spec = LINKABLE[doctype]
 	number = matching.compact(log.invoice_number)
 	amount = abs(flt(log.gross_amount))
 	days = _days_apart(row, spec["dates"], log.invoice_date or letter.received_at)
-	matched = [flt(row[f]) for f in spec["amounts"] if _same_amount(row[f], amount)]
+	amounts = [(flt(row[f]), _currency(row, by)) for f, by in spec["amounts"].items()]
+	matched = [
+		(value, currency)
+		for value, currency in amounts
+		if _same_amount(value, amount) and log.currency in (None, "", currency)
+	]
+	value, currency = (matched or amounts)[0]
 	evidence = []
 	if row.name in files:
 		evidence.append("file")
@@ -176,11 +207,16 @@ def _judge(doctype: str, row: Any, letter: Any, log: Any, files: set[str]) -> di
 		"party": row[spec["party"]],
 		"number": next((row[f] for f in spec["numbers"] if row[f]), None),
 		"date": next((row[f] for f in spec["dates"] if row[f]), None),
-		"amount": matched[0] if matched else flt(row[spec["amounts"][0]]),
+		"amount": value,
+		"currency": currency,
 		"evidence": evidence,
 		"score": sum(WEIGHTS[e] for e in evidence),
 		"days": days,
 	}
+
+
+def _currency(row: Any, field: str | None) -> str:
+	return row[field] if field else frappe.get_cached_value("Company", row.company, "default_currency")
 
 
 def _same_amount(value: Any, amount: float) -> bool:
@@ -204,6 +240,26 @@ def _same_files(letter: Any) -> dict[str, set[str]]:
 		):
 			found.setdefault(row.attached_to_doctype, set()).add(row.attached_to_name)
 	return found
+
+
+def _same_total(one: Any, other: Any, is_credit: bool) -> bool:
+	amounts = flt(one.gross_amount, 2), flt(other.gross_amount, 2)
+	# A credit note's total may be printed with or without the minus sign.
+	same = amounts[0] == amounts[1] or (is_credit and amounts[0] == -amounts[1])
+	return same and (not (one.currency and other.currency) or one.currency == other.currency)
+
+
+def _same_period(one: Any, other: Any, year: list | None) -> bool:
+	"""In the fiscal year `year`, which is the other's, or on its date; always, if a date is unknown."""
+	if not (one and other) or getdate(one) == getdate(other):
+		return True
+	return bool(year) and getdate(year[0]) <= getdate(one) <= getdate(year[1])
+
+
+def _same_supplier(closed: Any, closed_log: Any, letter: Any, log: Any) -> bool:
+	if closed.supplier and letter.supplier:
+		return closed.supplier == letter.supplier
+	return _same_issuer(closed_log, log)
 
 
 def _same_issuer(one: Any, other: Any) -> bool:

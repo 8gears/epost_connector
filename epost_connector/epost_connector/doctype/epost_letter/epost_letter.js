@@ -346,7 +346,7 @@ function suggestions_html(found) {
 					<span class="text-muted">${__(row.doctype)}</span></td>
 				<td>${esc(row.party)}<br><span class="text-muted">${esc(row.number)}</span></td>
 				<td>${row.date ? frappe.datetime.str_to_user(row.date) : ""}</td>
-				<td class="text-right">${format_number(row.amount, null, 2)}</td>
+				<td class="text-right">${esc(row.currency)} ${format_number(row.amount, null, 2)}</td>
 				<td>${why}${shared}</td>
 			</tr>`;
 		})

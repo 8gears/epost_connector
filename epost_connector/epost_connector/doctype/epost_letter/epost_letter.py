@@ -77,7 +77,8 @@ class ePostLetter(Document):
 		"""A supplier set on a waiting letter is the reviewer's answer; carry on."""
 		if self.status != "Waiting for Supplier" or not self.supplier or self.flags.in_processing:
 			return
-		if not self.has_value_changed("supplier"):
+		# An undo brings back a letter whose job found it closed and did nothing.
+		if not (self.has_value_changed("supplier") or self.flags.closing):
 			return
 		frappe.enqueue(
 			"epost_connector.inbox.process.process_letter_by_name",

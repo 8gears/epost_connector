@@ -322,7 +322,8 @@ days. Nothing is linked without a person choosing it. The letter becomes
   `Ignored` if a person had ignored the letter before.
 - When the document is cancelled or deleted, the letter returns to `Needs
   Review` and the Note says why.
-- The user needs write access to the letter and read access to the document.
+- The user needs write access to the letter and read access to the document, and
+  delete access to the draft when there is one.
 
 **Mark as Done** closes a letter that was dealt with and has no document, with
 an optional note. It differs from `Not Bookable`, which says that the paper is
@@ -330,8 +331,8 @@ of a kind that is never booked, and from `Ignored`, which says that nobody needs
 to look at it.
 
 A closed letter is refused by *Process again*, *Review* and draft creation. When
-the same bill arrives in another letter (same issuer, number and amount), that
-letter becomes `Duplicate`. A letter closed before it was extracted is not
+the same bill arrives in another letter, that letter becomes `Duplicate`: same
+issuer, number and amount, in the same fiscal year or with the same date. A letter closed before it was extracted is not
 recognised this way, since its number and amount were never read.
 
 ### The draft Purchase Invoice is where review happens

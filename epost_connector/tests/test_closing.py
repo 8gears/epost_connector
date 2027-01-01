@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
@@ -16,6 +17,7 @@ from epost_connector.inbox.closing import (
 	suggest_documents,
 	undo_close,
 )
+from epost_connector.inbox.documents import same_bill_closed
 from epost_connector.inbox.process import (
 	mark_not_bookable,
 	process,
@@ -107,6 +109,31 @@ class ClosingTestCase(ProcessTestCase):
 		bill = self.bill()
 		link_document(letter.name, "Purchase Invoice", bill)
 		return self.letter_doc("inbox-1"), bill
+
+	@contextmanager
+	def another_user(self):
+		"""A second database connection whose work is committed, unseen by this one's snapshot."""
+		frappe.db.commit()
+		frappe.db.count("ePost Letter")
+		mine = frappe.local.db
+		frappe.connect(site=frappe.local.site, set_admin_as_user=False)
+		try:
+			yield
+			frappe.db.commit()
+		finally:
+			frappe.db.close()
+			frappe.local.db = mine
+
+	@contextmanager
+	def another_user_without_commit(self):
+		mine = frappe.local.db
+		frappe.connect(site=frappe.local.site, set_admin_as_user=False)
+		try:
+			yield
+		finally:
+			frappe.db.rollback()
+			frappe.db.close()
+			frappe.local.db = mine
 
 	def drafts(self) -> int:
 		return frappe.db.count("Purchase Invoice", {"docstatus": 0})
@@ -252,8 +279,58 @@ class LinkTest(ClosingTestCase):
 		self.assertEqual(letter.status, "Needs Review")
 		self.assertIn(draft, letter.processing_note)
 
+	def test_a_draft_submitted_meanwhile_is_not_deleted(self):
+		with _returning(_invoice()):
+			sync_letters()
+		letter, bill = self.letter_doc("inbox-1"), self.bill()
+		draft = letter.purchase_invoice
+		self.booked.append(("Purchase Invoice", draft))
+		with self.another_user():
+			frappe.get_doc("Purchase Invoice", draft).submit()
+
+		with self.assertRaisesRegex(frappe.ValidationError, "submitted"):
+			link_document(letter.name, "Purchase Invoice", bill, replace_draft=1)
+		frappe.db.rollback()
+
+		self.assertEqual(frappe.db.get_value("Purchase Invoice", draft, "docstatus"), 1)
+		self.assertTrue(frappe.db.exists("GL Entry", {"voucher_no": draft}))
+
+	def test_undo_does_not_bring_back_a_duplicate_of_the_deleted_draft(self):
+		with _returning(_invoice()):
+			sync_letters()
+		letter, bill = self.letter_doc("inbox-1"), self.bill()
+		draft = letter.purchase_invoice
+		letter.db_set(
+			{"status": "Duplicate", "processing_note": f"Already recorded as Purchase Invoice {draft}."}
+		)
+
+		link_document(letter.name, "Purchase Invoice", bill, replace_draft=1)
+		undo_close(letter.name)
+
+		self.assertEqual(self.letter_doc("inbox-1").status, "Needs Review")
+
+	def test_undo_continues_a_letter_whose_supplier_was_chosen_just_before(self):
+		letter = self.waiting()
+		with patch("frappe.enqueue"):
+			letter.supplier = self.supplier
+			letter.save()
+			mark_done([letter.name])
+
+		with patch("frappe.enqueue") as enqueue:
+			undo_close(letter.name)
+
+		self.assertEqual(enqueue.call_args.kwargs["letter_name"], letter.name)
+		self.assertTrue(enqueue.call_args.kwargs["confirmed"])
+
 
 class LostDocumentTest(ClosingTestCase):
+	def test_before_migrate_a_cancel_and_the_pipeline_work_without_the_new_columns(self):
+		with patch.object(frappe.local.db, "has_column", return_value=False), patch("frappe.get_all") as read:
+			release_letters(frappe._dict(doctype="Journal Entry", name="X"), "on_cancel")
+			log = frappe._dict(invoice_number="R-1", gross_amount=10)
+			self.assertIsNone(same_bill_closed(frappe._dict(name="X"), log, self.company))
+		read.assert_not_called()
+
 	def assert_released(self, word: str, bill: str) -> None:
 		letter = self.letter_doc("inbox-1")
 		self.assertEqual(letter.status, "Needs Review")
@@ -290,20 +367,12 @@ class LostDocumentTest(ClosingTestCase):
 	def test_a_letter_linked_after_the_cancel_began_is_released_too(self):
 		"""With a second connection: the cancel's own snapshot does not show the link."""
 		letter = self.waiting()
-		frappe.db.commit()
-		frappe.db.count("ePost Letter")
-		cancelling = frappe.local.db
-		frappe.connect(site=frappe.local.site, set_admin_as_user=False)
-		try:
+		with self.another_user():
 			frappe.db.set_value(
 				"ePost Letter",
 				letter.name,
 				{"status": "Linked", "linked_doctype": "Purchase Invoice", "linked_document": "LATE-1"},
 			)
-			frappe.db.commit()
-		finally:
-			frappe.db.close()
-			frappe.local.db = cancelling
 
 		release_letters(frappe._dict(doctype="Purchase Invoice", name="LATE-1"), "on_cancel")
 
@@ -399,6 +468,74 @@ class ClosedLetterIsLeftAloneTest(ClosingTestCase):
 
 		self.assertEqual(frappe.db.get_value("ePost Letter", closed[0], "status"), "Done")
 		self.assertEqual(frappe.db.count("ePost Letter", {"status": "Waiting for Supplier"}), 0)
+
+	def test_the_retry_leaves_a_letter_whose_supplier_a_reviewer_chose_meanwhile(self):
+		letter = self.waiting()
+		frappe.get_doc(
+			{"doctype": "Supplier Alias", "alias_name": UNKNOWN, "supplier": self.supplier}
+		).insert(ignore_permissions=True)
+		find = matching.find
+
+		def find_and_choose(found, *args, **kwargs):
+			if found.name == letter.name:
+				frappe.db.set_value("ePost Letter", letter.name, "supplier", self.supplier)
+			return find(found, *args, **kwargs)
+
+		with patch("epost_connector.inbox.matching.find", find_and_choose):
+			retry_waiting()
+
+		# Left to the reviewer's own job, which learns from the choice.
+		self.assertEqual(self.letter_doc("inbox-1").status, "Waiting for Supplier")
+
+	def test_the_retry_holds_no_lock_on_a_letter_it_skips(self):
+		self.waiting()
+		frappe.get_doc(
+			{"doctype": "Supplier Alias", "alias_name": UNKNOWN, "supplier": self.supplier}
+		).insert(ignore_permissions=True)
+		find, seen = matching.find, []
+
+		def find_and_close(found, *args, **kwargs):
+			seen.append(found.name)
+			if len(seen) == 1:
+				mark_done([found.name])
+			elif len(seen) == 2:
+				with self.another_user_without_commit():
+					frappe.db.get_value("ePost Letter", seen[0], "name", for_update=True, wait=False)
+			return find(found, *args, **kwargs)
+
+		with patch("epost_connector.inbox.matching.find", find_and_close):
+			retry_waiting()
+
+		self.assertGreater(len(seen), 1)
+
+	def test_bulk_actions_lock_letters_in_one_order(self):
+		"""Two runs over the same letters in different orders would deadlock."""
+		self.waiting()
+		names = sorted(
+			frappe.get_all("ePost Letter", filters={"status": "Waiting for Supplier"}, pluck="name")
+		)
+		get_doc = frappe.get_doc
+		for action in (mark_done, mark_not_bookable):
+			locked = []
+
+			def spy(*args, locked=locked, **kwargs):
+				if args[0] == "ePost Letter" and kwargs.get("for_update"):
+					locked.append(args[1])
+				return get_doc(*args, **kwargs)
+
+			with self.subTest(action=action.__name__), patch("frappe.get_doc", spy):
+				action(names[::-1])
+				# Each save locks its letter once more.
+				self.assertEqual(list(dict.fromkeys(locked)), names)
+
+	def test_not_bookable_skips_a_letter_another_user_closed_meanwhile(self):
+		letter = self.waiting()
+		with self.another_user():
+			mark_done([letter.name])
+
+		self.assertEqual(mark_not_bookable([letter.name]), 0)
+
+		self.assertEqual(frappe.db.get_value("ePost Letter", letter.name, "status", for_update=True), "Done")
 
 	def test_process_again_review_and_the_draft_button(self):
 		names = self.each_closed()
@@ -508,10 +645,23 @@ class SameBillTwiceTest(ClosingTestCase):
 
 		self.assertEqual(status, "Drafted")
 
-	def test_the_number_may_be_written_differently(self):
+	def test_the_number_is_compared_as_the_submit_check_compares_it(self):
 		status = self.close_first_and_process_second(
-			lambda name: mark_done([name]), number=("12-754.178", "12 754 178")
+			lambda name: mark_done([name]), number=("RE-2024/7", " re-2024/\uff17\u200b")
 		)
+		self.assertEqual(status, "Duplicate")
+
+	def test_the_same_number_in_another_fiscal_year_is_another_bill(self):
+		def close(name):
+			log = frappe.db.get_value("ePost Letter", name, "extraction_log")
+			frappe.db.set_value("ePost Extraction Log", log, "invoice_date", "2023-05-02")
+			mark_done([name])
+
+		self.assertEqual(self.close_first_and_process_second(close), "Drafted")
+
+	def test_without_a_date_the_same_number_is_a_duplicate(self):
+		status = self.close_first_and_process_second(lambda name: mark_done([name]), invoice_date=None)
+
 		self.assertEqual(status, "Duplicate")
 
 	def test_a_longer_number_is_another_bill(self):
@@ -586,6 +736,18 @@ class PermissionTest(ClosingTestCase):
 
 
 class SuggestionTest(ClosingTestCase):
+	def test_an_amount_in_another_currency_is_no_match(self):
+		letter = self.waiting()
+		bill = self.bill()
+		found = suggest_documents(letter.name)
+		own = frappe.get_cached_value("Company", self.company, "default_currency")
+		self.assertEqual([(row["name"], row["currency"]) for row in found], [(bill, own)])
+
+		other = "USD" if own != "USD" else "EUR"
+		frappe.db.set_value("ePost Extraction Log", letter.extraction_log, "currency", other)
+
+		self.assertEqual(suggest_documents(letter.name), [])
+
 	def test_an_amount_five_cents_off_is_still_suggested(self):
 		letter = self.waiting()
 		for amount in (108.05, 108.15):

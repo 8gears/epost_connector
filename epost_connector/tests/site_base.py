@@ -37,9 +37,23 @@ def purge() -> None:
 
 	Purchase Invoices still go the long way: they are ERPNext's, not this app's.
 	"""
-	for name in frappe.get_all(
-		"Purchase Invoice", filters={"remarks": ("like", "%Imported from ePost letter%")}, pluck="name"
-	):
+	bills = frappe.get_all(
+		"Purchase Invoice",
+		filters={"remarks": ("like", "%Imported from ePost letter%")},
+		fields=["name", "docstatus"],
+		order_by="creation desc",
+	)
+	# A submitted bill cannot be deleted, and one left by an interrupted run would
+	# refuse every later delete. Newest first: an invoice with a live return cannot be cancelled.
+	for bill in bills:
+		if bill.docstatus == 1:
+			frappe.get_doc("Purchase Invoice", bill.name).cancel()
+	names = [bill.name for bill in bills]
+	if names:
+		# Other modules assert that no ledger rows are left.
+		for ledger in ("GL Entry", "Payment Ledger Entry"):
+			frappe.db.delete(ledger, {"voucher_type": "Purchase Invoice", "voucher_no": ("in", names)})
+	for name in names:
 		frappe.delete_doc("Purchase Invoice", name, force=True, ignore_permissions=True)
 
 	attachments = frappe.get_all(
@@ -137,6 +151,7 @@ class ePostSiteTestCase(IntegrationTestCase):
 		"flow_model": None,
 		"booking_use_llm": 0,
 		"mixed_taxes_template": None,
+		"check_bills": 0,
 		"last_sync_at": None,
 		"last_sync_status": None,
 	}

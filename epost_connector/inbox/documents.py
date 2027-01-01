@@ -68,9 +68,11 @@ def same_bill_closed(letter: Any, log: Any) -> Any:
 
 	Its booking may be a Journal Entry or have no number, where the duplicate
 	check on Purchase Invoices finds nothing. The amount has to agree because a
-	tax office sends every instalment under one number.
+	tax office sends every instalment under one number. A credit note may repeat
+	the number and amount of its invoice, so the two are told apart by type.
 	"""
-	if not log.invoice_number or not flt(log.gross_amount):
+	number = matching.compact(log.invoice_number)
+	if not number or not flt(log.gross_amount):
 		return None
 	closed = {
 		row.extraction_log: row
@@ -81,17 +83,22 @@ def same_bill_closed(letter: Any, log: Any) -> Any:
 				"name": ("!=", letter.name),
 				"extraction_log": ("is", "set"),
 			},
-			fields=["name", "status", "linked_document", "extraction_log"],
+			fields=["name", "status", "linked_document", "extraction_log", "document_kind"],
 		)
 	}
 	if not closed:
 		return None
 	twins = frappe.get_all(
 		LOG,
-		filters={"name": ("in", list(closed)), "invoice_number": log.invoice_number},
-		fields=["name", "vendor_name", "vendor_tax_id", "gross_amount", "currency"],
+		filters={"name": ("in", list(closed)), "invoice_number": ("like", _number_pattern(number))},
+		fields=["name", "invoice_number", "vendor_name", "vendor_tax_id", "gross_amount", "currency"],
 	)
+	is_credit = letter.document_kind == "Credit Note"
 	for twin in twins:
+		if matching.compact(twin.invoice_number) != number:
+			continue
+		if (closed[twin.name].document_kind == "Credit Note") != is_credit:
+			continue
 		same_amount = flt(twin.gross_amount, 2) == flt(log.gross_amount, 2)
 		same_currency = not (twin.currency and log.currency) or twin.currency == log.currency
 		if same_amount and same_currency and _same_issuer(twin, log):
@@ -125,8 +132,7 @@ def _conditions(spec: dict, log: Any, files: set[str]) -> list[list]:
 		conditions.append(["name", "in", sorted(files)])
 	number = matching.compact(log.invoice_number)
 	if len(number) >= MIN_NUMBER_LENGTH:
-		# Finds the number however it is spaced or dashed; `_judge` compares it exactly.
-		pattern = f"%{'%'.join(number)}%"
+		pattern = _number_pattern(number)
 		conditions += [[field, "like", pattern] for field in spec["numbers"]]
 	amount = abs(flt(log.gross_amount))
 	if amount:
@@ -134,6 +140,11 @@ def _conditions(spec: dict, log: Any, files: set[str]) -> list[list]:
 			for value in (amount, -amount):
 				conditions.append([field, "between", [value - AMOUNT_TOLERANCE, value + AMOUNT_TOLERANCE]])
 	return conditions
+
+
+def _number_pattern(number: str) -> str:
+	"""Finds a compact number however it is spaced or dashed; the caller compares it exactly."""
+	return f"%{'%'.join(number)}%"
 
 
 def _judge(doctype: str, row: Any, letter: Any, log: Any, files: set[str]) -> dict | None:

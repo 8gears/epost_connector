@@ -99,6 +99,10 @@ def release_letters(doc: Any, method: str | None = None) -> None:
 	).format(_(doc.doctype), doc.name)
 	for name in names:
 		letter = frappe.get_doc(DOCTYPE, name, for_update=True)
+		# Someone may have closed the letter another way before the lock was held.
+		link = (letter.status, letter.linked_doctype, letter.linked_document)
+		if link != ("Linked", doc.doctype, doc.name):
+			continue
 		_reopen(letter, "Needs Review", " ".join(filter(None, (reason, letter.note_before))))
 
 

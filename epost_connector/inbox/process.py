@@ -99,6 +99,8 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 		model = settings.flow_model if settings.booking_use_llm else None
 		match = matching.find(letter, log, model=model)
 		if not match.supplier:
+			if twin := _closed_twin(letter, log):
+				return _stop(letter, "Duplicate", twin)
 			return _stop(letter, "Waiting for Supplier", _waiting_note(log, match))
 		supplier, source, detail = match.supplier, match.source, match.reason
 	if confirmed or source == "LLM":
@@ -126,15 +128,8 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 				"Already recorded as Purchase Invoice {0}. If the invoice number was misread, review the letter."
 			).format(existing),
 		)
-	twin = None if cint(letter.not_duplicate) else documents.same_bill_closed(letter, log)
-	if twin:
-		return _stop(
-			letter,
-			"Duplicate",
-			_("The same bill came with letter {0}, which is {1}{2}.").format(
-				twin.name, _(twin.status), f" ({twin.linked_document})" if twin.linked_document else ""
-			),
-		)
+	if twin := _closed_twin(letter, log):
+		return _stop(letter, "Duplicate", twin)
 
 	if log.invoice_date and not in_fiscal_year(log.invoice_date, company):
 		return _stop(
@@ -152,6 +147,16 @@ def process_letter(letter: Any, force: bool = False, confirmed: bool = False) ->
 
 	create_draft(letter, supplier)
 	return True
+
+
+def _closed_twin(letter: Any, log: Any) -> str | None:
+	"""The note for a letter whose bill a person already closed with another letter."""
+	twin = None if cint(letter.not_duplicate) else documents.same_bill_closed(letter, log)
+	if not twin:
+		return None
+	return _("The same bill came with letter {0}, which is {1}{2}.").format(
+		twin.name, _(twin.status), f" ({twin.linked_document})" if twin.linked_document else ""
+	)
 
 
 def kind_doubt(letter: Any, log: Any) -> str | None:
@@ -212,6 +217,10 @@ def retry_waiting() -> dict:
 		if not log or letter.supplier:
 			continue
 		if matching.find(letter, log, model=None).supplier:
+			# Locked and read again: a person may have closed or reviewed it meanwhile.
+			letter = frappe.get_doc(DOCTYPE, name, for_update=True)
+			if letter.status != "Waiting for Supplier":
+				continue
 			letter.flags.reprocess = True
 			letter.status = "Downloaded"
 			process_letter(letter)

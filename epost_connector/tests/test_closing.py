@@ -523,6 +523,15 @@ class SameBillTwiceTest(ClosingTestCase):
 		)
 		self.assertEqual(status, "Drafted")
 
+	def test_a_credit_note_is_the_same_whichever_sign_its_total_is_printed_with(self):
+		def close(name):
+			frappe.db.set_value("ePost Letter", name, "document_kind", "Credit Note")
+			mark_done([name])
+
+		status = self.close_first_and_process_second(close, document_kind="Credit Note", gross_amount=-108.1)
+
+		self.assertEqual(status, "Duplicate")
+
 	def test_another_currency_is_not_a_duplicate(self):
 		status = self.close_first_and_process_second(lambda name: mark_done([name]), currency="EUR")
 
@@ -569,6 +578,13 @@ class PermissionTest(ClosingTestCase):
 
 
 class SuggestionTest(ClosingTestCase):
+	def test_an_amount_five_cents_off_is_still_suggested(self):
+		letter = self.waiting()
+		for amount in (108.05, 108.15):
+			with self.subTest(amount=amount):
+				bill = self.bill(amount=amount, number=f"OTHER-{amount}")
+				self.assertIn(bill, [row["name"] for row in suggest_documents(letter.name)])
+
 	def test_stronger_evidence_comes_first(self):
 		letter = self.waiting()
 		by_amount = self.bill()

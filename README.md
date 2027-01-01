@@ -318,7 +318,8 @@ days. Nothing is linked without a person choosing it. The letter becomes
 - One document may answer several letters, such as an invoice and its reminder.
 - A draft cannot be linked, because it books nothing yet.
 - If the pipeline had already drafted an invoice from the letter, that draft is
-  deleted after a confirmation. An undo then leads to `Needs Review`.
+  deleted after a confirmation. An undo then leads to `Needs Review`, or to
+  `Ignored` if a person had ignored the letter before.
 - When the document is cancelled or deleted, the letter returns to `Needs
   Review` and the Note says why.
 - The user needs write access to the letter and read access to the document.
@@ -330,7 +331,8 @@ to look at it.
 
 A closed letter is refused by *Process again*, *Review* and draft creation. When
 the same bill arrives in another letter (same issuer, number and amount), that
-letter becomes `Duplicate`.
+letter becomes `Duplicate`. A letter closed before it was extracted is not
+recognised this way, since its number and amount were never read.
 
 ### The draft Purchase Invoice is where review happens
 

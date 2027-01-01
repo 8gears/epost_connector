@@ -39,7 +39,8 @@ LINKABLE = {
 }
 
 #: Swiss bills round to 0.05; a booking may hold the unrounded total.
-AMOUNT_TOLERANCE = 0.05
+#: The extra tenth of a cent absorbs float noise at the edge.
+AMOUNT_TOLERANCE = 0.051
 CLOSE_DAYS = 10
 FAR_DAYS = 90
 MIN_NUMBER_LENGTH = 4
@@ -99,7 +100,9 @@ def same_bill_closed(letter: Any, log: Any) -> Any:
 			continue
 		if (closed[twin.name].document_kind == "Credit Note") != is_credit:
 			continue
-		same_amount = flt(twin.gross_amount, 2) == flt(log.gross_amount, 2)
+		amounts = flt(twin.gross_amount, 2), flt(log.gross_amount, 2)
+		# A credit note's total may be printed with or without the minus sign.
+		same_amount = amounts[0] == amounts[1] or (is_credit and amounts[0] == -amounts[1])
 		same_currency = not (twin.currency and log.currency) or twin.currency == log.currency
 		if same_amount and same_currency and _same_issuer(twin, log):
 			return closed[twin.name]
@@ -181,8 +184,7 @@ def _judge(doctype: str, row: Any, letter: Any, log: Any, files: set[str]) -> di
 
 
 def _same_amount(value: Any, amount: float) -> bool:
-	# The extra tenth of a cent absorbs float noise at the edge of the tolerance.
-	return bool(amount) and abs(abs(flt(value)) - amount) <= AMOUNT_TOLERANCE + 0.001
+	return bool(amount) and abs(abs(flt(value)) - amount) <= AMOUNT_TOLERANCE
 
 
 def _days_apart(row: Any, fields: tuple[str, ...], on: Any) -> int:

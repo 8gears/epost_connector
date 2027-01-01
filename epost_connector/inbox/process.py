@@ -380,8 +380,8 @@ def mark_not_bookable(names: str | list) -> int:
 	if isinstance(names, str):
 		names = json.loads(names) if names.startswith("[") else [names]
 	done = 0
-	for name in names:
-		letter = frappe.get_doc(DOCTYPE, name)
+	for name in sorted(names):
+		letter = frappe.get_doc(DOCTYPE, name, for_update=True)
 		letter.check_permission("write")
 		if letter.status in {"Drafted", "Ignored"} | CLOSED_BY_PERSON:
 			continue

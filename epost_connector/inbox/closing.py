@@ -62,7 +62,9 @@ def mark_done(names: str | list, note: str | None = None) -> int:
 		names = json.loads(names) if names.startswith("[") else [names]
 	text = f"{_('Marked as done by {0}.').format(frappe.session.user)} {(note or '').strip()}".strip()
 	done = 0
-	for name in names:
+	# Sorted, here and wherever letters are locked in a row: two runs over the same
+	# letters in different orders would deadlock.
+	for name in sorted(names):
 		letter = _writable(name)
 		if letter.status in TERMINAL_STATUSES:
 			continue
@@ -91,6 +93,7 @@ def release_letters(doc: Any, method: str | None = None) -> None:
 		DOCTYPE,
 		filters={"status": "Linked", "linked_doctype": doc.doctype, "linked_document": doc.name},
 		pluck="name",
+		order_by="name",
 	)
 	reason = (
 		_("{0} {1}, which this letter was linked to, was deleted.")
